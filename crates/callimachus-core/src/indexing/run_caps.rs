@@ -130,7 +130,8 @@ impl LlmProvider for CappedProvider {
         let response = match self.inner.complete(req).await {
             Ok(r) => r,
             Err(e) => {
-                self.state.settle(prompt_estimate, 0);
+                // Refusals/truncations are billed; count what the API charged.
+                self.state.settle(prompt_estimate, e.billed_input_tokens());
                 return Err(e);
             }
         };

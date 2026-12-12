@@ -15,10 +15,10 @@ pub enum LlmError {
     #[error(
         "response truncated: stop_reason=max_tokens with no text (max_tokens={max_tokens}); thinking likely consumed the budget — raise max_tokens"
     )]
-    MaxTokensExhausted { max_tokens: u32 },
+    MaxTokensExhausted { max_tokens: u32, input_tokens: u32 },
 
     #[error("model refused the request (stop_reason=refusal)")]
-    Refused,
+    Refused { input_tokens: u32 },
 
     #[error("subprocess error: {0}")]
     Subprocess(String),
@@ -34,3 +34,15 @@ pub enum LlmError {
 }
 
 pub type Result<T> = std::result::Result<T, LlmError>;
+
+impl LlmError {
+    /// Input tokens the API billed for a call that failed after completing
+    /// (refusal / truncation), so callers can keep cap accounting honest.
+    pub fn billed_input_tokens(&self) -> u64 {
+        match self {
+            LlmError::MaxTokensExhausted { input_tokens, .. }
+            | LlmError::Refused { input_tokens } => u64::from(*input_tokens),
+            _ => 0,
+        }
+    }
+}

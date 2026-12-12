@@ -330,9 +330,16 @@ impl LlmProvider for AnthropicApiProvider {
 
                 // Billed either way; but never hand back an empty string as a result.
                 match api_resp.stop_reason.as_deref() {
-                    Some("refusal") => return Err(LlmError::Refused),
+                    Some("refusal") => {
+                        return Err(LlmError::Refused {
+                            input_tokens: api_resp.usage.input_tokens,
+                        });
+                    }
                     Some("max_tokens") if text.is_empty() => {
-                        return Err(LlmError::MaxTokensExhausted { max_tokens });
+                        return Err(LlmError::MaxTokensExhausted {
+                            max_tokens,
+                            input_tokens: api_resp.usage.input_tokens,
+                        });
                     }
                     _ => {}
                 }
@@ -1041,7 +1048,13 @@ mod tests {
         let p = provider_with_base_url(&server.uri());
         let err = p.complete(req("hi")).await.unwrap_err();
         assert!(
-            matches!(err, LlmError::MaxTokensExhausted { max_tokens: 16000 }),
+            matches!(
+                err,
+                LlmError::MaxTokensExhausted {
+                    max_tokens: 16000,
+                    input_tokens: 1
+                }
+            ),
             "{err}"
         );
         assert!(err.to_string().contains("max_tokens"));
@@ -1065,7 +1078,7 @@ mod tests {
         mock_ok(&server, body).await;
         let p = provider_with_base_url(&server.uri());
         let err = p.complete(req("hi")).await.unwrap_err();
-        assert!(matches!(err, LlmError::Refused), "{err}");
+        assert!(matches!(err, LlmError::Refused { .. }), "{err}");
     }
 
     // ---- Models API: "latest" resolution and staleness ----
