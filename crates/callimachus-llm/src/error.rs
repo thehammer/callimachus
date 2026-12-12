@@ -12,6 +12,14 @@ pub enum LlmError {
     #[error("request failed ({status}): {message}")]
     ApiError { status: u16, message: String },
 
+    #[error(
+        "response truncated: stop_reason=max_tokens with no text (max_tokens={max_tokens}); thinking likely consumed the budget — raise max_tokens"
+    )]
+    MaxTokensExhausted { max_tokens: u32 },
+
+    #[error("model refused the request (stop_reason=refusal)")]
+    Refused,
+
     #[error("subprocess error: {0}")]
     Subprocess(String),
 

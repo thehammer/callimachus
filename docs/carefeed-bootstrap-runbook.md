@@ -50,10 +50,14 @@ api_key = "sk-ant-api..."    # or omit and set ANTHROPIC_API_KEY env var
 [model_tiers]
 enabled = true
 default = "sonnet"
-haiku_model = "claude-haiku-4-5"
-sonnet_model = "claude-sonnet-4-5"
-opus_model = "claude-opus-4-7"
+haiku_model = "claude-haiku-5-5"      # or "latest": resolved once at startup via the Models API
+sonnet_model = "claude-sonnet-5-5"
+opus_model = "claude-opus-5-5"
 ```
+
+A pinned model triggers one best-effort Models API check at startup and a single
+`newer <family> model available` warning if a newer one exists. `"latest"` fails the run
+if it cannot be resolved; the resolved ID (never `"latest"`) is what artifacts record.
 
 Cost note: Using Anthropic API directly is ~5× faster than claude-code subprocess and
 costs real money (Claude Sonnet tokens). See the cost sampling checkpoint in §2 before

@@ -121,7 +121,7 @@ Create `~/Library/Application Support/callimachus/config.toml` (macOS) or `~/.co
 ```toml
 [llm]
 api_key = "sk-ant-..."
-model = "claude-haiku-4-5-20251001"   # optional, defaults to haiku
+model = "claude-haiku-5-5"   # optional, defaults to haiku
 ```
 
 Callimachus reads this file at startup. The key is not read from the shell environment and is not visible to other tools that read `ANTHROPIC_API_KEY`.

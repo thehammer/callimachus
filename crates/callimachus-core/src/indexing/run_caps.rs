@@ -165,6 +165,12 @@ impl LlmProvider for CappedProvider {
             .map(|p| CappedProvider::wrap(p, &self.state))
     }
 
+    async fn list_models(
+        &self,
+    ) -> Option<callimachus_llm::error::Result<Vec<callimachus_llm::models::ModelInfo>>> {
+        self.inner.list_models().await
+    }
+
     async fn probe_rate_limits(&self) {
         self.inner.probe_rate_limits().await
     }

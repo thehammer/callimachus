@@ -144,8 +144,8 @@ impl RateLimiter {
 
 Key details:
 - Base URL: `https://api.anthropic.com/v1/messages`
-- Default model: `claude-sonnet-4-5` (overridable in constructor or per-request)
-- Default `max_tokens`: 2000
+- Default model: `claude-haiku-5-5` (overridable in constructor or per-request)
+- Default `max_tokens`: 16000 (adaptive thinking on 5.x models consumes it)
 - Headers: `x-api-key`, `anthropic-version: 2023-06-01`, `content-type: application/json`
 - Retry: up to 3 attempts. 429 → `RateLimited` + exponential backoff (1s, 4s, 16s). 500/529 → retry with 2s backoff. Other 4xx → `ApiError`, no retry.
 - Track `input_tokens` and `output_tokens` from the response `usage` object. Use `pricing.rs` to compute `cost_usd`. Both stored in an `Arc<Mutex<ProviderUsage>>` so `usage()` is thread-safe.

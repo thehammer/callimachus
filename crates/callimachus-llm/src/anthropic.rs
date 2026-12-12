@@ -7,12 +7,17 @@ use crate::{
     budget::{ModelFamily, TokenBudget, model_family_of},
     concurrency::{AdaptiveLimiter, ConcurrencyStats, RateLimitSnapshot},
     error::{LlmError, Result},
+    models::{self, Family, ModelInfo},
     pricing,
     provider::{CompletionRequest, CompletionResponse, LlmProvider, ProviderUsage},
 };
 
-const DEFAULT_MODEL: &str = "claude-haiku-4-5";
-const DEFAULT_MAX_TOKENS: u32 = 2000;
+const DEFAULT_MODEL: &str = models::HAIKU;
+/// Generous because 5.x models run adaptive thinking, which consumes
+/// `max_tokens`. Requests are non-streaming.
+const DEFAULT_MAX_TOKENS: u32 = 16000;
+/// Page size for `GET /v1/models` (the API maximum).
+const MODELS_PAGE_LIMIT: u32 = 1000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const MAX_RETRIES: u32 = 3;
 /// Fixed safety-cap semaphore width (the budget gate is the real control).
@@ -24,6 +29,8 @@ pub struct AnthropicApiProvider {
     api_key: String,
     base_url: String,
     default_model: String,
+    /// Explicit `output_config.effort`; `None` picks a per-family default.
+    effort: Option<String>,
     usage: Arc<Mutex<ProviderUsage>>,
     /// Shared fixed safety-cap limiter.
     limiter: Arc<AdaptiveLimiter>,
@@ -64,6 +71,7 @@ impl AnthropicApiProvider {
             base_url: base_url
                 .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string()),
             default_model: model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            effort: None,
             usage: Arc::new(Mutex::new(ProviderUsage::default())),
             limiter: Arc::new(AdaptiveLimiter::new_fixed(SAFETY_CAP, "anthropic")),
             budget: Arc::new(TokenBudget::new("anthropic")),
@@ -83,9 +91,88 @@ impl AnthropicApiProvider {
             api_key: self.api_key.clone(),
             base_url: self.base_url.clone(),
             default_model: model.into(),
+            effort: self.effort.clone(),
             usage: Arc::clone(&self.usage),
             limiter: Arc::clone(&self.limiter),
             budget: Arc::clone(&self.budget),
+        }
+    }
+
+    /// Override `output_config.effort` (`"low"`, `"medium"`, `"high"`, ...) for
+    /// generation-5+ models. Default: `medium` for Opus, `low` for Haiku/Sonnet.
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = Some(effort.into());
+        self
+    }
+
+    /// Effort to send for `model`; `None` for models that don't take it.
+    fn effort_for(&self, model: &str) -> Option<String> {
+        if !models::is_restricted_generation(model) {
+            return None;
+        }
+        Some(self.effort.clone().unwrap_or_else(|| {
+            match models::Family::of(model) {
+                Some(Family::Opus) => "medium",
+                _ => "low",
+            }
+            .to_string()
+        }))
+    }
+
+    /// `GET /v1/models` URL derived from the messages URL.
+    fn models_url(&self) -> String {
+        match self.base_url.strip_suffix("/messages") {
+            Some(root) => format!("{root}/models"),
+            None => format!("{}/v1/models", self.base_url.trim_end_matches('/')),
+        }
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>> {
+        #[derive(Deserialize)]
+        struct Page {
+            data: Vec<ModelInfo>,
+            #[serde(default)]
+            has_more: bool,
+            last_id: Option<String>,
+        }
+        let url = self.models_url();
+        let mut all = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut query = vec![("limit", MODELS_PAGE_LIMIT.to_string())];
+            if let Some(id) = &after {
+                query.push(("after_id", id.clone()));
+            }
+            let resp = self
+                .client
+                .get(&url)
+                .query(&query)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .send()
+                .await
+                .map_err(|e| LlmError::Other(e.to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let message = resp
+                    .json::<ApiErrorBody>()
+                    .await
+                    .map(|b| b.error.message)
+                    .unwrap_or_else(|_| "unknown error".to_string());
+                return Err(LlmError::ApiError {
+                    status: status.as_u16(),
+                    message,
+                });
+            }
+            let page: Page = resp
+                .json()
+                .await
+                .map_err(|e| LlmError::Other(e.to_string()))?;
+            all.extend(page.data);
+            match (page.has_more, page.last_id) {
+                (true, Some(id)) => after = Some(id),
+                _ => return Ok(all),
+            }
         }
     }
 
@@ -105,6 +192,14 @@ struct ApiRequest {
     /// when `None` so the API applies its own default.
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    /// Only sent for generation-5+ models; see [`AnthropicApiProvider::effort_for`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    effort: String,
 }
 
 #[derive(Serialize)]
@@ -118,6 +213,8 @@ struct ApiResponse {
     content: Vec<ContentBlock>,
     model: String,
     usage: ApiUsage,
+    #[serde(default)]
+    stop_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -165,7 +262,13 @@ impl LlmProvider for AnthropicApiProvider {
                 role: "user".to_string(),
                 content: req.prompt.clone(),
             }],
-            temperature: req.temperature,
+            // Generation-5+ models 400 on non-default sampling params.
+            temperature: req
+                .temperature
+                .filter(|_| !models::is_restricted_generation(&model)),
+            output_config: self
+                .effort_for(&model)
+                .map(|effort| OutputConfig { effort }),
         };
 
         let mut last_err = LlmError::Other("no attempts made".to_string());
@@ -224,6 +327,15 @@ impl LlmProvider for AnthropicApiProvider {
                     reservation.settle(input_tokens, output_tokens, snap);
                 }
                 // If no headers, reservation drops here → full estimate refunded.
+
+                // Billed either way; but never hand back an empty string as a result.
+                match api_resp.stop_reason.as_deref() {
+                    Some("refusal") => return Err(LlmError::Refused),
+                    Some("max_tokens") if text.is_empty() => {
+                        return Err(LlmError::MaxTokensExhausted { max_tokens });
+                    }
+                    _ => {}
+                }
 
                 return Ok(CompletionResponse {
                     text,
@@ -315,6 +427,10 @@ impl LlmProvider for AnthropicApiProvider {
     }
 
     /// Build a variant of this provider that defaults to `model`.
+    async fn list_models(&self) -> Option<Result<Vec<ModelInfo>>> {
+        Some(self.fetch_models().await)
+    }
+
     fn with_model_override(&self, model: &str) -> Option<Arc<dyn LlmProvider>> {
         Some(Arc::new(self.with_model(model)))
     }
@@ -340,6 +456,14 @@ impl LlmProvider for AnthropicApiProvider {
         };
         match self.complete(req).await {
             Ok(_) => {
+                tracing::info!(
+                    "[pipeline] rate limits discovered: family={family} label={}",
+                    self.budget.label(),
+                );
+            }
+            // A 1-token probe on a thinking model legitimately truncates; the
+            // headers were still read, so the budget is seeded.
+            Err(LlmError::MaxTokensExhausted { .. }) => {
                 tracing::info!(
                     "[pipeline] rate limits discovered: family={family} label={}",
                     self.budget.label(),
@@ -523,7 +647,7 @@ mod tests {
     #[test]
     fn name_and_parallel() {
         let p = AnthropicApiProvider::new("k".to_string(), None, None);
-        assert_eq!(p.name(), "claude-haiku-4-5");
+        assert_eq!(p.name(), "claude-haiku-5-5");
         assert!(p.supports_parallel());
     }
 
@@ -641,6 +765,7 @@ mod tests {
             api_key: "test-key".to_string(),
             base_url: server.uri(),
             default_model: DEFAULT_MODEL.to_string(),
+            effort: None,
             usage: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::provider::ProviderUsage::default(),
             )),
@@ -777,5 +902,315 @@ mod tests {
         );
 
         variant.complete(req("hi")).await.unwrap();
+    }
+
+    // ---- 5.x request shape ----
+
+    async fn sent_body(server: &MockServer) -> serde_json::Value {
+        let reqs = server.received_requests().await.unwrap();
+        serde_json::from_slice(
+            &reqs
+                .iter()
+                .find(|r| r.method.as_str() == "POST")
+                .unwrap()
+                .body,
+        )
+        .unwrap()
+    }
+
+    async fn mock_ok(server: &MockServer, body: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn default_model_and_max_tokens_are_current() {
+        let server = MockServer::start().await;
+        mock_ok(&server, make_success_body("ok", models::HAIKU)).await;
+        let p = provider_with_base_url(&server.uri());
+        assert_eq!(p.name(), "claude-haiku-5-5");
+        p.complete(req("hi")).await.unwrap();
+        let body = sent_body(&server).await;
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["max_tokens"], 16000);
+    }
+
+    #[tokio::test]
+    async fn effort_defaults_by_family_and_is_configurable() {
+        for (model, want) in [
+            ("claude-haiku-5-5", "low"),
+            ("claude-sonnet-5-5", "low"),
+            ("claude-opus-5-5", "medium"),
+        ] {
+            let server = MockServer::start().await;
+            mock_ok(&server, make_success_body("ok", model)).await;
+            let p = AnthropicApiProvider::new("k".into(), Some(model.into()), Some(server.uri()));
+            p.complete(req("hi")).await.unwrap();
+            assert_eq!(
+                sent_body(&server).await["output_config"]["effort"],
+                want,
+                "{model}"
+            );
+        }
+
+        let server = MockServer::start().await;
+        mock_ok(&server, make_success_body("ok", "claude-sonnet-5-5")).await;
+        let p = AnthropicApiProvider::new(
+            "k".into(),
+            Some("claude-sonnet-5-5".into()),
+            Some(server.uri()),
+        )
+        .with_effort("high");
+        p.complete(req("hi")).await.unwrap();
+        assert_eq!(sent_body(&server).await["output_config"]["effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn older_models_get_no_output_config_but_keep_temperature() {
+        let server = MockServer::start().await;
+        mock_ok(&server, make_success_body("ok", "claude-sonnet-4-6")).await;
+        let p = AnthropicApiProvider::new(
+            "k".into(),
+            Some("claude-sonnet-4-6".into()),
+            Some(server.uri()),
+        );
+        let mut r = req("hi");
+        r.temperature = Some(0.0);
+        p.complete(r).await.unwrap();
+        let body = sent_body(&server).await;
+        assert!(body.get("output_config").is_none());
+        assert_eq!(body["temperature"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn gen5_never_sends_temperature_or_seed_and_no_assistant_message() {
+        let server = MockServer::start().await;
+        mock_ok(&server, make_success_body("ok", models::SONNET)).await;
+        let p =
+            AnthropicApiProvider::new("k".into(), Some(models::SONNET.into()), Some(server.uri()));
+        let mut r = req("hi");
+        r.temperature = Some(0.0);
+        r.seed = Some(42);
+        p.complete(r).await.unwrap();
+        let body = sent_body(&server).await;
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("seed").is_none());
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.last().unwrap()["role"], "user", "no prefill");
+    }
+
+    #[tokio::test]
+    async fn thinking_blocks_are_ignored() {
+        let server = MockServer::start().await;
+        mock_ok(
+            &server,
+            serde_json::json!({
+                "id": "msg", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "xyz"},
+                    {"type": "text", "text": "answer"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 2}
+            }),
+        )
+        .await;
+        let p = provider_with_base_url(&server.uri());
+        assert_eq!(p.complete(req("hi")).await.unwrap().text, "answer");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_with_empty_text_is_an_error() {
+        let server = MockServer::start().await;
+        mock_ok(
+            &server,
+            serde_json::json!({
+                "id": "msg", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "thinking", "thinking": "long...", "signature": "s"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 1, "output_tokens": 16000}
+            }),
+        )
+        .await;
+        let p = provider_with_base_url(&server.uri());
+        let err = p.complete(req("hi")).await.unwrap_err();
+        assert!(
+            matches!(err, LlmError::MaxTokensExhausted { max_tokens: 16000 }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("max_tokens"));
+    }
+
+    #[tokio::test]
+    async fn max_tokens_with_partial_text_is_returned() {
+        let server = MockServer::start().await;
+        let mut body = make_success_body("partial", "claude-sonnet-5-5");
+        body["stop_reason"] = "max_tokens".into();
+        mock_ok(&server, body).await;
+        let p = provider_with_base_url(&server.uri());
+        assert_eq!(p.complete(req("hi")).await.unwrap().text, "partial");
+    }
+
+    #[tokio::test]
+    async fn refusal_is_an_error() {
+        let server = MockServer::start().await;
+        let mut body = make_success_body("", "claude-sonnet-5-5");
+        body["stop_reason"] = "refusal".into();
+        mock_ok(&server, body).await;
+        let p = provider_with_base_url(&server.uri());
+        let err = p.complete(req("hi")).await.unwrap_err();
+        assert!(matches!(err, LlmError::Refused), "{err}");
+    }
+
+    // ---- Models API: "latest" resolution and staleness ----
+
+    fn model_json(id: &str, created: &str) -> serde_json::Value {
+        serde_json::json!({"type": "model", "id": id, "display_name": id, "created_at": created})
+    }
+
+    /// Two pages: the newest sonnet is on page 2.
+    async fn mock_models(server: &MockServer, with_newer_sonnet: bool) {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", "test-key"))
+            .and(header("anthropic-version", ANTHROPIC_VERSION))
+            .and(wiremock::matchers::query_param_is_missing("after_id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    model_json("claude-sonnet-4-5", "2025-09-29T00:00:00Z"),
+                    model_json("claude-haiku-5-5", "2026-06-01T00:00:00Z"),
+                    model_json("claude-opus-5-5", "2026-06-01T00:00:00Z"),
+                    model_json("not-claude", "2030-01-01T00:00:00Z"),
+                ],
+                "has_more": true, "last_id": "claude-opus-5-5"
+            })))
+            .mount(server)
+            .await;
+        let mut page2 = vec![model_json("claude-sonnet-5-5", "2026-06-01T00:00:00Z")];
+        if with_newer_sonnet {
+            page2.push(model_json("claude-sonnet-5-6", "2026-09-01T00:00:00Z"));
+        }
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::query_param(
+                "after_id",
+                "claude-opus-5-5",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": page2, "has_more": false, "last_id": null
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn latest_resolves_across_pages_by_family_and_created_at() {
+        let server = MockServer::start().await;
+        mock_models(&server, true).await;
+        let p = provider_with_base_url(&server.uri());
+        let resolved = models::resolve_tier_models(&p, ["latest", "latest", "claude-opus-5-5"])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved,
+            ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-5"]
+        );
+        let gets = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count();
+        assert_eq!(gets, 2, "one paginated listing, not one per tier");
+    }
+
+    #[tokio::test]
+    async fn latest_fails_fast_on_api_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(make_error_body("bad key")))
+            .mount(&server)
+            .await;
+        let p = provider_with_base_url(&server.uri());
+        let err = models::resolve_tier_models(&p, ["latest", models::SONNET, models::OPUS])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("latest"), "{err}");
+        assert!(err.to_string().contains("bad key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn latest_fails_when_family_has_no_match() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [model_json("claude-haiku-5-5", "2026-06-01T00:00:00Z")],
+                "has_more": false
+            })))
+            .mount(&server)
+            .await;
+        let p = provider_with_base_url(&server.uri());
+        assert!(
+            models::resolve_tier_models(&p, [models::HAIKU, "latest", models::OPUS])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_models_never_fail_on_models_api_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let p = provider_with_base_url(&server.uri());
+        let out = models::resolve_tier_models(&p, [models::HAIKU, models::SONNET, models::OPUS])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out, [models::HAIKU, models::SONNET, models::OPUS]);
+    }
+
+    #[tokio::test]
+    async fn staleness_fires_only_when_newer_model_listed() {
+        for (newer, expect) in [(true, Some("claude-sonnet-5-6")), (false, None)] {
+            let server = MockServer::start().await;
+            mock_models(&server, newer).await;
+            let p = provider_with_base_url(&server.uri());
+            let listed = p.list_models().await.unwrap().unwrap();
+            let found = models::newer_than(models::SONNET, models::Family::Sonnet, &listed)
+                .map(|m| m.id.as_str());
+            assert_eq!(found, expect);
+            // Pinned ids come back unchanged either way.
+            let out =
+                models::resolve_tier_models(&p, [models::HAIKU, models::SONNET, models::OPUS])
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(out[1], models::SONNET);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_anthropic_provider_skips_resolution() {
+        let dry = crate::DryRunProvider::new();
+        assert!(
+            models::resolve_tier_models(&dry, ["latest", "latest", "latest"])
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

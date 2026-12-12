@@ -375,6 +375,24 @@ impl IndexPipeline {
     pub async fn run(&self, corpus: &Corpus, opts: IndexOptions) -> anyhow::Result<IndexResult> {
         let mut result = IndexResult::default();
 
+        // Resolve `"latest"` tier models once (and check pinned ones for
+        // staleness) before building providers. Skipped for dry-run/estimate
+        // runs and providers without a Models API.
+        let mut opts = opts;
+        if opts.tier_config.enabled && !opts.dry_run && !opts.estimate {
+            let cfg = &opts.tier_config;
+            let resolved = callimachus_llm::models::resolve_tier_models(
+                self.llm.as_ref(),
+                [&cfg.haiku_model, &cfg.sonnet_model, &cfg.opus_model],
+            )
+            .await?;
+            if let Some([haiku, sonnet, opus]) = resolved {
+                opts.tier_config.haiku_model = haiku;
+                opts.tier_config.sonnet_model = sonnet;
+                opts.tier_config.opus_model = opus;
+            }
+        }
+
         // Build tier providers once for the whole run.
         let mut tiers = build_tier_providers(Arc::clone(&self.llm), &opts.tier_config);
 

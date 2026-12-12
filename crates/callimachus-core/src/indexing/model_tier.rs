@@ -9,6 +9,7 @@
 //! All policy lives in [`TierConfig`]; the default is `enabled = false`
 //! (single-model mode, backward-compatible).
 
+use callimachus_llm::models;
 use serde::{Deserialize, Serialize};
 
 // ── Tier enum ────────────────────────────────────────────────────────────────
@@ -90,11 +91,12 @@ pub struct TierConfig {
     /// Tier used for all entities when `enabled = false`, and as the
     /// catch-all when no rule fires.
     pub default: ModelTier,
-    /// API model string for the Haiku tier, e.g. `"claude-haiku-4-5"`.
+    /// API model string for the Haiku tier, e.g. `"claude-haiku-5-5"`, or
+    /// `"latest"` to resolve the newest Haiku via the Models API at startup.
     pub haiku_model: String,
-    /// API model string for the Sonnet tier, e.g. `"claude-sonnet-4-5"`.
+    /// API model string for the Sonnet tier, e.g. `"claude-sonnet-5-5"`, or `"latest"`.
     pub sonnet_model: String,
-    /// API model string for the Opus tier, e.g. `"claude-opus-4-7"`.
+    /// API model string for the Opus tier, e.g. `"claude-opus-5-5"`, or `"latest"`.
     pub opus_model: String,
     /// Thresholds for Opus promotion.
     pub opus_rules: OpusThresholds,
@@ -107,9 +109,9 @@ impl Default for TierConfig {
         Self {
             enabled: false,
             default: ModelTier::Sonnet,
-            haiku_model: "claude-haiku-4-5".to_string(),
-            sonnet_model: "claude-sonnet-4-5".to_string(),
-            opus_model: "claude-opus-4-7".to_string(),
+            haiku_model: models::HAIKU.to_string(),
+            sonnet_model: models::SONNET.to_string(),
+            opus_model: models::OPUS.to_string(),
             opus_rules: OpusThresholds::default(),
             sonnet_rules: SonnetThresholds::default(),
         }
@@ -438,8 +440,28 @@ mod tests {
     fn model_name_returns_correct_string() {
         let cfg = enabled_cfg();
         let r = router(&cfg);
-        assert_eq!(r.model_name(ModelTier::Haiku), "claude-haiku-4-5");
-        assert_eq!(r.model_name(ModelTier::Sonnet), "claude-sonnet-4-5");
-        assert_eq!(r.model_name(ModelTier::Opus), "claude-opus-4-7");
+        assert_eq!(r.model_name(ModelTier::Haiku), "claude-haiku-5-5");
+        assert_eq!(r.model_name(ModelTier::Sonnet), "claude-sonnet-5-5");
+        assert_eq!(r.model_name(ModelTier::Opus), "claude-opus-5-5");
+    }
+}
+
+#[cfg(test)]
+mod default_model_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_resolve_to_current_generation() {
+        let c = TierConfig::default();
+        assert_eq!(c.haiku_model, "claude-haiku-5-5");
+        assert_eq!(c.sonnet_model, "claude-sonnet-5-5");
+        assert_eq!(c.opus_model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn latest_is_accepted_from_config() {
+        let c: TierConfig = serde_json::from_str(r#"{"sonnet_model":"latest"}"#).unwrap();
+        assert_eq!(c.sonnet_model, "latest");
+        assert_eq!(c.haiku_model, "claude-haiku-5-5");
     }
 }

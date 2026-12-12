@@ -11,6 +11,7 @@ pub mod embedding;
 pub mod error;
 pub mod estimating;
 mod failing;
+pub mod models;
 mod openai_embed;
 pub mod pricing;
 mod provider;
