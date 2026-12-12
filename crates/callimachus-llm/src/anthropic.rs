@@ -1217,6 +1217,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_model_check_is_best_effort_and_rejects_latest() {
+        // Listing works, newer model exists: Ok (warns, never fails).
+        let server = MockServer::start().await;
+        mock_models(&server, true).await;
+        let p = provider_with_base_url(&server.uri());
+        models::check_single_model(&p, models::SONNET)
+            .await
+            .unwrap();
+        // The base model's own listing is what the check consults: one request.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2); // 2 pages
+
+        // Models API failure never fails a pinned single-model run.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(make_error_body("bad key")))
+            .mount(&server)
+            .await;
+        let p = provider_with_base_url(&server.uri());
+        models::check_single_model(&p, models::SONNET)
+            .await
+            .unwrap();
+
+        // "latest" for [llm].model is rejected up front, with no request made.
+        let server = MockServer::start().await;
+        let p = provider_with_base_url(&server.uri());
+        let err = models::check_single_model(&p, "latest").await.unwrap_err();
+        assert!(err.to_string().contains("[llm].model"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Providers without a Models API are skipped.
+        let dry = crate::DryRunProvider::new();
+        models::check_single_model(&dry, dry.name()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn non_anthropic_provider_skips_resolution() {
         let dry = crate::DryRunProvider::new();
         assert!(

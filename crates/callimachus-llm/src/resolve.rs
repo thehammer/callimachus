@@ -17,6 +17,8 @@ pub enum ProviderConfig {
         /// `None` → read from `ANTHROPIC_API_KEY`.
         api_key: Option<String>,
         model: Option<String>,
+        /// `output_config.effort` for generation-5+ models; `None` → per-family default.
+        effort: Option<String>,
         #[allow(dead_code)]
         max_parallel_calls: Option<u32>,
     },
@@ -41,6 +43,7 @@ pub fn auto_detect() -> Result<ProviderConfig> {
         return Ok(ProviderConfig::AnthropicApi {
             api_key: None,
             model: None,
+            effort: None,
             max_parallel_calls: None,
         });
     }
@@ -78,14 +81,34 @@ fn claude_on_path() -> bool {
     false
 }
 
+/// Anthropic provider with the configured model and effort applied.
+/// `base_url` is `None` outside tests.
+fn anthropic_provider(
+    key: String,
+    model: Option<String>,
+    effort: Option<String>,
+    base_url: Option<String>,
+) -> AnthropicApiProvider {
+    let provider = AnthropicApiProvider::new(key, model, base_url);
+    match effort {
+        Some(effort) => provider.with_effort(effort),
+        None => provider,
+    }
+}
+
 /// Build a boxed provider from a config.
 pub fn build(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
     match config {
-        ProviderConfig::AnthropicApi { api_key, model, .. } => {
+        ProviderConfig::AnthropicApi {
+            api_key,
+            model,
+            effort,
+            ..
+        } => {
             let key = api_key
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
                 .ok_or(LlmError::NoProvider)?;
-            Ok(Box::new(AnthropicApiProvider::new(key, model, None)))
+            Ok(Box::new(anthropic_provider(key, model, effort, None)))
         }
         ProviderConfig::ClaudeCode {
             claude_bin,
@@ -243,11 +266,44 @@ mod tests {
         let result = build(ProviderConfig::AnthropicApi {
             api_key: None,
             model: None,
+            effort: None,
             max_parallel_calls: None,
         });
         let err = result
             .err()
             .expect("expected build to fail without API key");
         assert!(matches!(err, LlmError::NoProvider));
+    }
+
+    #[tokio::test]
+    async fn configured_effort_reaches_the_request() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_test", "type": "message", "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "model": "claude-sonnet-5-5",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+        let provider = anthropic_provider(
+            "k".into(),
+            Some("claude-sonnet-5-5".into()),
+            Some("high".into()),
+            Some(server.uri()),
+        );
+        provider
+            .complete(crate::CompletionRequest {
+                prompt: "hi".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body["output_config"]["effort"], "high");
     }
 }

@@ -55,6 +55,10 @@ sonnet_model = "claude-sonnet-5-5"
 opus_model = "claude-opus-5-5"
 ```
 
+Optionally set `effort = "low"` under `[llm]` (Claude 5+ `output_config.effort`; default `low` for
+Haiku/Sonnet, `medium` for Opus). With `[model_tiers]` disabled, the single `[llm].model` is pinned
+(`"latest"` is rejected there) and gets the same staleness check.
+
 A pinned model triggers one best-effort Models API check at startup and a single
 `newer <family> model available` warning if a newer one exists. `"latest"` fails the run
 if it cannot be resolved; the resolved ID (never `"latest"`) is what artifacts record.

@@ -175,6 +175,35 @@ pub async fn resolve_tier_models(
     Ok(Some(out))
 }
 
+/// Staleness check for the single model used when tier routing is disabled
+/// (`[llm].model`, or the provider default).
+///
+/// Best-effort: one Models API listing, one `warn!` if a newer model in the
+/// same family exists, never fails on API errors, and skips providers without
+/// a Models API. `"latest"` is **not** accepted here: a bare `[llm].model` has
+/// no family to resolve within, so it is rejected up front with a clear error
+/// (use `[model_tiers]` with `"latest"`, or pin a model).
+pub async fn check_single_model(provider: &dyn LlmProvider, configured: &str) -> Result<()> {
+    if configured == LATEST {
+        return Err(LlmError::Other(
+            "`[llm].model = \"latest\"` is not supported: pin a model id, or enable \
+             [model_tiers] and set a tier model to \"latest\""
+                .into(),
+        ));
+    }
+    let Some(family) = Family::of(configured) else {
+        return Ok(());
+    };
+    match provider.list_models().await {
+        Some(Ok(models)) => {
+            resolve_one(configured, family, &models)?;
+        }
+        Some(Err(e)) => tracing::debug!("model staleness check skipped: {e}"),
+        None => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

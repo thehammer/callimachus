@@ -122,7 +122,13 @@ Create `~/Library/Application Support/callimachus/config.toml` (macOS) or `~/.co
 [llm]
 api_key = "sk-ant-..."
 model = "claude-haiku-5-5"   # optional, defaults to haiku
+effort = "low"               # optional; Claude 5+ `output_config.effort`. Default: low (haiku/sonnet), medium (opus)
 ```
+
+`[llm].model` must be a pinned model id; `"latest"` is only accepted for the `[model_tiers]` models (a bare
+`[llm].model` has no family to resolve within). At startup a pinned model gets one best-effort Models API
+check and a single `newer <family> model available` warning if a newer one exists, whether or not tier
+routing is enabled.
 
 Callimachus reads this file at startup. The key is not read from the shell environment and is not visible to other tools that read `ANTHROPIC_API_KEY`.
 

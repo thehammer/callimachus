@@ -379,17 +379,24 @@ impl IndexPipeline {
         // staleness) before building providers. Skipped for dry-run/estimate
         // runs and providers without a Models API.
         let mut opts = opts;
-        if opts.tier_config.enabled && !opts.dry_run && !opts.estimate {
-            let cfg = &opts.tier_config;
-            let resolved = callimachus_llm::models::resolve_tier_models(
-                self.llm.as_ref(),
-                [&cfg.haiku_model, &cfg.sonnet_model, &cfg.opus_model],
-            )
-            .await?;
-            if let Some([haiku, sonnet, opus]) = resolved {
-                opts.tier_config.haiku_model = haiku;
-                opts.tier_config.sonnet_model = sonnet;
-                opts.tier_config.opus_model = opus;
+        if !opts.dry_run && !opts.estimate {
+            if opts.tier_config.enabled {
+                let cfg = &opts.tier_config;
+                let resolved = callimachus_llm::models::resolve_tier_models(
+                    self.llm.as_ref(),
+                    [&cfg.haiku_model, &cfg.sonnet_model, &cfg.opus_model],
+                )
+                .await?;
+                if let Some([haiku, sonnet, opus]) = resolved {
+                    opts.tier_config.haiku_model = haiku;
+                    opts.tier_config.sonnet_model = sonnet;
+                    opts.tier_config.opus_model = opus;
+                }
+            } else {
+                // Single-model run: every call goes to the base provider's
+                // model, so that is the one to check for staleness.
+                callimachus_llm::models::check_single_model(self.llm.as_ref(), self.llm.name())
+                    .await?;
             }
         }
 
@@ -970,6 +977,31 @@ mod tests {
 
         let count = db.chunk_count(&corpus.id).unwrap();
         assert_eq!(count, 0, "dry-run should not write chunks");
+    }
+
+    /// The model check runs in the default (tiering disabled) configuration:
+    /// the base provider's model is validated before any pass starts. A
+    /// `"latest"` base model is rejected without touching the network.
+    #[tokio::test]
+    async fn single_model_run_checks_the_base_model() {
+        let (db, corpus) = setup();
+        let pipeline = IndexPipeline {
+            db: db.clone(),
+            adapter: Arc::new(FakeAdapter),
+            llm: Arc::new(callimachus_llm::AnthropicApiProvider::new(
+                "test-key".to_string(),
+                Some("latest".to_string()),
+                None,
+            )),
+            embedder: None,
+        };
+        let opts = IndexOptions {
+            passes: vec![crate::types::Pass::Chunk],
+            ..Default::default()
+        };
+        assert!(!opts.tier_config.enabled);
+        let err = pipeline.run(&corpus, opts).await.unwrap_err();
+        assert!(err.to_string().contains("[llm].model"), "{err}");
     }
 
     /// When tier routing is enabled and the base provider supports
