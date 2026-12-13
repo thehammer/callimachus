@@ -1,8 +1,10 @@
 //! Pinned current-generation Claude model IDs, plus helpers for model families,
 //! generations, and `"latest"` resolution against the Anthropic Models API.
 //!
-//! This is the single place that names default models. Everything else
-//! (`TierConfig::default`, the Anthropic provider's default) reads from here.
+//! The defaults (`TierConfig::default`, the Anthropic provider) are
+//! [`LATEST`], resolved against the Models API when the Anthropic provider is
+//! built for a run. The pinned ids below are the documented values for anyone
+//! who wants to pin a model instead.
 
 use serde::Deserialize;
 
@@ -11,7 +13,7 @@ use crate::{
     provider::LlmProvider,
 };
 
-/// Pinned current Haiku. No date suffix.
+/// Pinned current Haiku (use to opt out of `"latest"`). No date suffix.
 pub const HAIKU: &str = "claude-haiku-5-5";
 /// Pinned current Sonnet. No date suffix.
 pub const SONNET: &str = "claude-sonnet-5-5";
@@ -175,33 +177,46 @@ pub async fn resolve_tier_models(
     Ok(Some(out))
 }
 
-/// Staleness check for the single model used when tier routing is disabled
-/// (`[llm].model`, or the provider default).
+/// Resolve the single model used when tier routing is disabled (`[llm].model`,
+/// or the provider default, which is `"latest"`).
 ///
-/// Best-effort: one Models API listing, one `warn!` if a newer model in the
-/// same family exists, never fails on API errors, and skips providers without
-/// a Models API. `"latest"` is **not** accepted here: a bare `[llm].model` has
-/// no family to resolve within, so it is rejected up front with a clear error
-/// (use `[model_tiers]` with `"latest"`, or pin a model).
-pub async fn check_single_model(provider: &dyn LlmProvider, configured: &str) -> Result<()> {
-    if configured == LATEST {
-        return Err(LlmError::Other(
-            "`[llm].model = \"latest\"` is not supported: pin a model id, or enable \
-             [model_tiers] and set a tier model to \"latest\""
-                .into(),
-        ));
-    }
-    let Some(family) = Family::of(configured) else {
-        return Ok(());
-    };
-    match provider.list_models().await {
-        Some(Ok(models)) => {
-            resolve_one(configured, family, &models)?;
+/// * `"latest"` → newest Haiku (the provider default family) via the Models
+///   API; `Ok(Some(id))`. A failed listing or no match is an error.
+/// * pinned → best-effort staleness `warn!`, never fails on API errors;
+///   `Ok(None)`.
+///
+/// Providers without a Models API (dry-run, Claude Code CLI) yield `Ok(None)`.
+pub async fn resolve_single_model(
+    provider: &dyn LlmProvider,
+    configured: &str,
+) -> Result<Option<String>> {
+    let family = if configured == LATEST {
+        Family::Haiku
+    } else {
+        match Family::of(configured) {
+            Some(f) => f,
+            None => return Ok(None),
         }
-        Some(Err(e)) => tracing::debug!("model staleness check skipped: {e}"),
-        None => {}
+    };
+    let Some(listed) = provider.list_models().await else {
+        return Ok(None);
+    };
+    match listed {
+        Ok(models) => {
+            let id = resolve_one(configured, family, &models)?;
+            if configured == LATEST {
+                tracing::info!("[pipeline] resolved base model \"latest\" → {id}");
+                return Ok(Some(id));
+            }
+        }
+        Err(e) if configured == LATEST => {
+            return Err(LlmError::Other(format!(
+                "cannot resolve \"latest\" model: Models API request failed: {e}"
+            )));
+        }
+        Err(e) => tracing::debug!("model staleness check skipped: {e}"),
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

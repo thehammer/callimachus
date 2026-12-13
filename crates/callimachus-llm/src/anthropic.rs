@@ -12,7 +12,9 @@ use crate::{
     provider::{CompletionRequest, CompletionResponse, LlmProvider, ProviderUsage},
 };
 
-const DEFAULT_MODEL: &str = models::HAIKU;
+/// Resolved to the newest Haiku before any request is sent (see
+/// `models::resolve_single_model`); never sent to the API as-is.
+const DEFAULT_MODEL: &str = models::LATEST;
 /// Generous because 5.x models run adaptive thinking, which consumes
 /// `max_tokens`. Requests are non-streaming.
 const DEFAULT_MAX_TOKENS: u32 = 16000;
@@ -251,6 +253,13 @@ impl LlmProvider for AnthropicApiProvider {
             .model
             .clone()
             .unwrap_or_else(|| self.default_model.clone());
+        if model == models::LATEST {
+            return Err(LlmError::Other(
+                "model \"latest\" was not resolved to a concrete id before the request; \
+                 refusing to send it to the API"
+                    .into(),
+            ));
+        }
         let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
         let family = model_family_of(&model);
         let key = EstimatorKey::new(req.kind.clone(), req.pass.clone());
@@ -562,7 +571,11 @@ mod tests {
     }
 
     fn provider_with_base_url(base_url: &str) -> AnthropicApiProvider {
-        AnthropicApiProvider::new("test-key".to_string(), None, Some(base_url.to_string()))
+        AnthropicApiProvider::new(
+            "test-key".to_string(),
+            Some(models::HAIKU.to_string()),
+            Some(base_url.to_string()),
+        )
     }
 
     fn req(prompt: &str) -> CompletionRequest {
@@ -654,7 +667,7 @@ mod tests {
     #[test]
     fn name_and_parallel() {
         let p = AnthropicApiProvider::new("k".to_string(), None, None);
-        assert_eq!(p.name(), "claude-haiku-5-5");
+        assert_eq!(p.name(), "latest");
         assert!(p.supports_parallel());
     }
 
@@ -771,7 +784,7 @@ mod tests {
             client: reqwest::Client::new(),
             api_key: "test-key".to_string(),
             base_url: server.uri(),
-            default_model: DEFAULT_MODEL.to_string(),
+            default_model: models::HAIKU.to_string(),
             effort: None,
             usage: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::provider::ProviderUsage::default(),
@@ -1217,18 +1230,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_model_check_is_best_effort_and_rejects_latest() {
-        // Listing works, newer model exists: Ok (warns, never fails).
+    async fn single_model_resolution_latest_and_pinned() {
+        // Default ("latest") resolves to the newest haiku; paginated: 2 requests.
         let server = MockServer::start().await;
         mock_models(&server, true).await;
         let p = provider_with_base_url(&server.uri());
-        models::check_single_model(&p, models::SONNET)
+        let id = models::resolve_single_model(&p, "latest").await.unwrap();
+        assert_eq!(id.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // Pinned: staleness check only, nothing to swap in.
+        let id = models::resolve_single_model(&p, models::SONNET)
             .await
             .unwrap();
-        // The base model's own listing is what the check consults: one request.
-        assert_eq!(server.received_requests().await.unwrap().len(), 2); // 2 pages
+        assert_eq!(id, None);
 
-        // Models API failure never fails a pinned single-model run.
+        // Models API failure: pinned never fails, "latest" fails loudly.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/models"))
@@ -1236,20 +1253,55 @@ mod tests {
             .mount(&server)
             .await;
         let p = provider_with_base_url(&server.uri());
-        models::check_single_model(&p, models::SONNET)
+        assert_eq!(
+            models::resolve_single_model(&p, models::SONNET)
+                .await
+                .unwrap(),
+            None
+        );
+        let err = models::resolve_single_model(&p, "latest")
             .await
-            .unwrap();
-
-        // "latest" for [llm].model is rejected up front, with no request made.
-        let server = MockServer::start().await;
-        let p = provider_with_base_url(&server.uri());
-        let err = models::check_single_model(&p, "latest").await.unwrap_err();
-        assert!(err.to_string().contains("[llm].model"), "{err}");
-        assert!(server.received_requests().await.unwrap().is_empty());
+            .unwrap_err();
+        assert!(err.to_string().contains("latest"), "{err}");
 
         // Providers without a Models API are skipped.
         let dry = crate::DryRunProvider::new();
-        models::check_single_model(&dry, dry.name()).await.unwrap();
+        assert_eq!(
+            models::resolve_single_model(&dry, "latest").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolved_latest_is_never_sent() {
+        let server = MockServer::start().await;
+        let p = AnthropicApiProvider::new("k".into(), None, Some(server.uri()));
+        let err = p.complete(req("hi")).await.unwrap_err();
+        assert!(err.to_string().contains("not resolved"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_tiers_call_resolver_and_pinned_tier_does_not_resolve() {
+        let server = MockServer::start().await;
+        mock_models(&server, true).await;
+        let p = provider_with_base_url(&server.uri());
+        // Defaults are all "latest": the Models API is consulted.
+        let out = models::resolve_tier_models(&p, ["latest", "latest", "latest"])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out,
+            ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-5"]
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        // A pinned tier comes back untouched (older pin, newer model exists).
+        let out = models::resolve_tier_models(&p, ["latest", "claude-sonnet-4-5", "latest"])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out[1], "claude-sonnet-4-5");
     }
 
     #[tokio::test]

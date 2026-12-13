@@ -121,14 +121,21 @@ Create `~/Library/Application Support/callimachus/config.toml` (macOS) or `~/.co
 ```toml
 [llm]
 api_key = "sk-ant-..."
-model = "claude-haiku-5-5"   # optional, defaults to haiku
+# model = "claude-haiku-5-5"   # optional; default is "latest" (newest Haiku). Uncomment to pin.
 effort = "low"               # optional; Claude 5+ `output_config.effort`. Default: low (haiku/sonnet), medium (opus)
 ```
 
-`[llm].model` must be a pinned model id; `"latest"` is only accepted for the `[model_tiers]` models (a bare
-`[llm].model` has no family to resolve within). At startup a pinned model gets one best-effort Models API
-check and a single `newer <family> model available` warning if a newer one exists, whether or not tier
-routing is enabled.
+**Default is `"latest"`.** Unless you pin a model, Callimachus asks the Anthropic Models API
+(`GET /v1/models`) once per run for the newest model in each family (`claude-{haiku|sonnet|opus}-*`, by
+`created_at`) and logs the resolved id. Artifacts and run logs record the resolved id, never `"latest"`.
+If resolution fails (network, auth, no match) the run fails with a clear error; there is no silent fallback.
+`dry-run` and `--estimate` never call the network.
+
+To pin, set a concrete id: `[llm].model = "claude-haiku-5-5"` and/or, under `[model_tiers]`,
+`haiku_model` / `sonnet_model` / `opus_model` (currently `claude-haiku-5-5`, `claude-sonnet-5-5`,
+`claude-opus-5-5`). Pinned models skip resolution; they get one best-effort Models API check and a single
+`newer <family> model available` warning if a newer one exists. With tier routing off, an unset
+`[llm].model` (or `"latest"`) means the newest Haiku.
 
 Callimachus reads this file at startup. The key is not read from the shell environment and is not visible to other tools that read `ANTHROPIC_API_KEY`.
 
