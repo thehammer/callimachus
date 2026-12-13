@@ -342,12 +342,14 @@ impl LlmProvider for AnthropicApiProvider {
                     Some("refusal") => {
                         return Err(LlmError::Refused {
                             input_tokens: api_resp.usage.input_tokens,
+                            output_tokens: api_resp.usage.output_tokens,
                         });
                     }
                     Some("max_tokens") if text.is_empty() => {
                         return Err(LlmError::MaxTokensExhausted {
                             max_tokens,
                             input_tokens: api_resp.usage.input_tokens,
+                            output_tokens: api_resp.usage.output_tokens,
                         });
                     }
                     _ => {}
@@ -442,11 +444,11 @@ impl LlmProvider for AnthropicApiProvider {
         false
     }
 
-    /// Build a variant of this provider that defaults to `model`.
     async fn list_models(&self) -> Option<Result<Vec<ModelInfo>>> {
         Some(self.fetch_models().await)
     }
 
+    /// Build a variant of this provider that defaults to `model`.
     fn with_model_override(&self, model: &str) -> Option<Arc<dyn LlmProvider>> {
         Some(Arc::new(self.with_model(model)))
     }
@@ -1065,7 +1067,8 @@ mod tests {
                 err,
                 LlmError::MaxTokensExhausted {
                     max_tokens: 16000,
-                    input_tokens: 1
+                    input_tokens: 1,
+                    output_tokens: 16000
                 }
             ),
             "{err}"

@@ -281,7 +281,7 @@ impl SourceAdapter for CodeAdapter {
     /// Generate a purpose statement for a code entity.
     ///
     /// Runs static analysis to decide whether to request block blurbs, then
-    /// calls the LLM (claude-haiku-3-5) with a tailored prompt.
+    /// calls the LLM (the provider's configured model) with a tailored prompt.
     async fn extract_purpose(
         &self,
         entity: &Entity,

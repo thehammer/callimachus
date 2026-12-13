@@ -16,6 +16,8 @@ pub struct WatcherConfig {
     pub debounce_ms: u64,
     /// Max parallel LLM calls forwarded to `IndexOptions`.
     pub concurrency: Option<usize>,
+    /// Model tier config (carries `"latest"` ids, resolved on every reindex).
+    pub tier_config: crate::indexing::model_tier::TierConfig,
 }
 
 impl Default for WatcherConfig {
@@ -23,6 +25,7 @@ impl Default for WatcherConfig {
         Self {
             debounce_ms: 500,
             concurrency: None,
+            tier_config: Default::default(),
         }
     }
 }
@@ -116,6 +119,7 @@ impl CorpusWatcher {
                         };
                         let opts = IndexOptions {
                             concurrency: self.config.concurrency,
+                            tier_config: self.config.tier_config.clone(),
                             ..Default::default()
                         };
 

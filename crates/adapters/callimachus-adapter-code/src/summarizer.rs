@@ -128,7 +128,6 @@ Return ONLY the summary text, no JSON, no preamble."#,
 
     let req = CompletionRequest {
         prompt,
-        model: Some("claude-haiku-4-5-20251001".to_string()),
         max_tokens: Some(200),
         chunk_id: Some(chunk.id.clone()),
         kind: chunk.kind.clone(),
@@ -182,7 +181,6 @@ Return ONLY the summary text, no JSON, no preamble."#,
 
     let req = CompletionRequest {
         prompt,
-        model: Some("claude-haiku-4-5-20251001".to_string()),
         max_tokens: Some(200),
         chunk_id: Some(chunk.id.clone()),
         kind: "file".to_string(),
@@ -305,5 +303,57 @@ mod tests {
                 "language label {label:?} has no display name in summarizer::display_name"
             );
         }
+    }
+
+    /// Records the `model` field of every request so tests can assert the
+    /// summariser leaves model choice to the (tier-resolved) provider.
+    struct RecordingLlm(std::sync::Mutex<Vec<Option<String>>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecordingLlm {
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+        ) -> callimachus_llm::error::Result<callimachus_llm::CompletionResponse> {
+            self.0.lock().unwrap().push(req.model);
+            Ok(callimachus_llm::CompletionResponse {
+                text: "summary".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                model_used: "x".into(),
+            })
+        }
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn supports_parallel(&self) -> bool {
+            true
+        }
+        fn usage(&self) -> callimachus_llm::ProviderUsage {
+            Default::default()
+        }
+        fn reset_usage(&self) {}
+    }
+
+    #[tokio::test]
+    async fn summary_requests_carry_no_model_override() {
+        use callimachus_adapter_contract::Location;
+        let llm = RecordingLlm(Default::default());
+        let chunk = |kind: &str| {
+            Chunk::new(
+                "c".into(),
+                None,
+                kind.into(),
+                Location::new("c", "src/lib.rs::foo"),
+                "fn foo() {}".into(),
+            )
+        };
+        summarize_chunk(&chunk("function"), &ExtractedCodeStructure::default(), &llm)
+            .await
+            .unwrap();
+        summarize_file(&chunk("file"), &llm).await.unwrap();
+        let seen = llm.0.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(Option::is_none), "{seen:?}");
     }
 }

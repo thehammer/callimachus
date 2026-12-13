@@ -38,6 +38,7 @@ pub struct CapState {
     started: Instant,
     calls: AtomicU64,
     input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
     reached: Mutex<Option<&'static str>>,
 }
 
@@ -48,8 +49,14 @@ impl CapState {
             started: Instant::now(),
             calls: AtomicU64::new(0),
             input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
             reached: Mutex::new(None),
         })
+    }
+
+    /// Output tokens billed so far across the run (successes and billed failures).
+    pub fn output_tokens(&self) -> u64 {
+        self.output_tokens.load(Ordering::SeqCst)
     }
 
     /// Admit one call, reserving `reserve` input tokens for it, or return the
@@ -89,6 +96,10 @@ impl CapState {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.input_tokens.fetch_add(reserve, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn add_output(&self, tokens: u64) {
+        self.output_tokens.fetch_add(tokens, Ordering::SeqCst);
     }
 
     /// Replace a call's reservation with what it really used (0 if it failed).
@@ -132,6 +143,7 @@ impl LlmProvider for CappedProvider {
             Err(e) => {
                 // Refusals/truncations are billed; count what the API charged.
                 self.state.settle(prompt_estimate, e.billed_input_tokens());
+                self.state.add_output(e.billed_output_tokens());
                 return Err(e);
             }
         };
@@ -141,6 +153,7 @@ impl LlmProvider for CappedProvider {
             n => n,
         };
         self.state.settle(prompt_estimate, used);
+        self.state.add_output(u64::from(response.output_tokens));
         Ok(response)
     }
 
@@ -244,6 +257,45 @@ mod tests {
         call(&p).await.unwrap();
         call(&p).await.unwrap();
         assert!(reason(call(&p).await.unwrap_err()).contains("max_input_tokens"));
+    }
+
+    /// Provider that always fails with a billed truncation.
+    struct Truncating;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Truncating {
+        async fn complete(
+            &self,
+            _req: CompletionRequest,
+        ) -> callimachus_llm::error::Result<CompletionResponse> {
+            Err(LlmError::MaxTokensExhausted {
+                max_tokens: 100,
+                input_tokens: 40,
+                output_tokens: 100,
+            })
+        }
+        fn name(&self) -> &str {
+            "truncating"
+        }
+        fn supports_parallel(&self) -> bool {
+            true
+        }
+        fn usage(&self) -> ProviderUsage {
+            ProviderUsage::default()
+        }
+        fn reset_usage(&self) {}
+    }
+
+    #[tokio::test]
+    async fn billed_failures_settle_input_and_output_tokens() {
+        let state = CapState::new(RunCaps {
+            max_calls: Some(10),
+            ..Default::default()
+        });
+        let p = CappedProvider::wrap(Arc::new(Truncating), &state);
+        assert!(call(&p).await.is_err());
+        assert_eq!(state.input_tokens.load(Ordering::SeqCst), 40);
+        assert_eq!(state.output_tokens(), 100);
     }
 
     #[tokio::test]

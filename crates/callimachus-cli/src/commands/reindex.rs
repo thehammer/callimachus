@@ -139,6 +139,7 @@ pub async fn run(
             dry_run: false,
             stable_sampling,
             change_manifest,
+            tier_config: config.model_tiers.clone(),
             ..Default::default()
         },
     )

@@ -359,6 +359,51 @@ fn is_llm_pass(pass: &Pass) -> bool {
     )
 }
 
+/// Resolve `"latest"` model ids (and check pinned ones for staleness) for a run.
+///
+/// Rewrites `opts.tier_config` with concrete ids and returns the base provider
+/// pinned to the resolved model. Every entry point that builds an Anthropic
+/// provider (`index`, `reindex`, `watch`, ...) must call this before making LLM
+/// calls; the provider rejects an unresolved `"latest"`. Skipped (no network)
+/// for dry-run/estimate runs and providers without a Models API.
+pub async fn resolve_run_models(
+    llm: &Arc<dyn LlmProvider>,
+    opts: &mut IndexOptions,
+) -> anyhow::Result<Arc<dyn LlmProvider>> {
+    let mut base_llm = Arc::clone(llm);
+    if opts.dry_run || opts.estimate {
+        return Ok(base_llm);
+    }
+    if opts.tier_config.enabled {
+        let cfg = &opts.tier_config;
+        let resolved = callimachus_llm::models::resolve_tier_models(
+            llm.as_ref(),
+            [&cfg.haiku_model, &cfg.sonnet_model, &cfg.opus_model],
+        )
+        .await?;
+        if let Some([haiku, sonnet, opus]) = resolved {
+            // The base provider (used for untiered calls) defaults to
+            // "latest" too: pin it to the resolved Haiku.
+            if llm.name() == callimachus_llm::models::LATEST {
+                base_llm = llm.with_model_override(&haiku).unwrap_or(base_llm);
+            }
+            opts.tier_config.haiku_model = haiku;
+            opts.tier_config.sonnet_model = sonnet;
+            opts.tier_config.opus_model = opus;
+        }
+    } else if let Some(id) =
+        // Single-model run: every call goes to the base provider's model, so
+        // that is the one to check for staleness.
+        callimachus_llm::models::resolve_single_model(llm.as_ref(), llm.name())
+                .await?
+    {
+        base_llm = llm
+            .with_model_override(&id)
+            .ok_or_else(|| anyhow::anyhow!("provider cannot switch to resolved model {id}"))?;
+    }
+    Ok(base_llm)
+}
+
 /// The orchestrator.  Runs each requested pass in order, recording a run-log
 /// entry per pass.
 pub struct IndexPipeline {
@@ -376,43 +421,9 @@ impl IndexPipeline {
         let mut result = IndexResult::default();
 
         // Resolve `"latest"` tier models once (and check pinned ones for
-        // staleness) before building providers. Skipped for dry-run/estimate
-        // runs and providers without a Models API.
+        // staleness) before building providers.
         let mut opts = opts;
-        let mut base_llm: Arc<dyn LlmProvider> = Arc::clone(&self.llm);
-        if !opts.dry_run && !opts.estimate {
-            if opts.tier_config.enabled {
-                let cfg = &opts.tier_config;
-                let resolved = callimachus_llm::models::resolve_tier_models(
-                    self.llm.as_ref(),
-                    [&cfg.haiku_model, &cfg.sonnet_model, &cfg.opus_model],
-                )
-                .await?;
-                if let Some([haiku, sonnet, opus]) = resolved {
-                    // The base provider (used for untiered calls) defaults to
-                    // "latest" too: pin it to the resolved Haiku.
-                    if self.llm.name() == callimachus_llm::models::LATEST {
-                        base_llm = self.llm.with_model_override(&haiku).unwrap_or(base_llm);
-                    }
-                    opts.tier_config.haiku_model = haiku;
-                    opts.tier_config.sonnet_model = sonnet;
-                    opts.tier_config.opus_model = opus;
-                }
-            } else {
-                // Single-model run: every call goes to the base provider's
-                // model, so that is the one to check for staleness.
-                if let Some(id) = callimachus_llm::models::resolve_single_model(
-                    self.llm.as_ref(),
-                    self.llm.name(),
-                )
-                .await?
-                {
-                    base_llm = self.llm.with_model_override(&id).ok_or_else(|| {
-                        anyhow::anyhow!("provider cannot switch to resolved model {id}")
-                    })?;
-                }
-            }
-        }
+        let base_llm = resolve_run_models(&self.llm, &mut opts).await?;
 
         // Build tier providers once for the whole run.
         let mut tiers = build_tier_providers(Arc::clone(&base_llm), &opts.tier_config);

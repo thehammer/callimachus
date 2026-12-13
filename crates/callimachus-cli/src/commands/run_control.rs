@@ -113,12 +113,7 @@ impl EstimateProfile {
                 overhead: API_CALL_OVERHEAD_TOKENS,
                 calls_per_minute: None,
                 concurrency,
-                usd_model: Some(
-                    model
-                        .clone()
-                        .or_else(|| config.llm.model.clone())
-                        .unwrap_or_else(|| "claude-sonnet".to_string()),
-                ),
+                usd_model: Some(pricing_model(model.as_deref(), config)),
             },
             ProviderConfig::DryRun => Self {
                 overhead: API_CALL_OVERHEAD_TOKENS,
@@ -140,6 +135,33 @@ impl EstimateProfile {
             None => calls.div_ceil(self.concurrency.max(1) as u64) * API_SECS_PER_CALL,
         }
     }
+}
+
+/// The model id to price an estimate with. `"latest"` (or unset) is mapped to
+/// the family's current pinned id without touching the network: with tiering
+/// on, the default tier's model; otherwise the base model, which `"latest"`
+/// resolves to the Haiku family.
+fn pricing_model(model: Option<&str>, config: &GlobalConfig) -> String {
+    use callimachus_core::indexing::model_tier::ModelTier;
+    use callimachus_llm::models::{HAIKU, LATEST, OPUS, SONNET};
+
+    let tiers = &config.model_tiers;
+    let configured = model.or(config.llm.model.as_deref()).unwrap_or(LATEST);
+    let (configured, pinned) = if tiers.enabled {
+        match tiers.default {
+            ModelTier::Haiku => (tiers.haiku_model.as_str(), HAIKU),
+            ModelTier::Sonnet => (tiers.sonnet_model.as_str(), SONNET),
+            ModelTier::Opus => (tiers.opus_model.as_str(), OPUS),
+        }
+    } else {
+        (configured, HAIKU)
+    };
+    if configured == LATEST {
+        pinned
+    } else {
+        configured
+    }
+    .to_string()
 }
 
 /// Print the per-pass estimate table.
@@ -255,5 +277,25 @@ mod tests {
             usd_model: Some("sonnet".into()),
         };
         assert_eq!(api.wall_secs(25), 15);
+    }
+
+    #[test]
+    fn latest_is_priced_at_the_pinned_family_without_network() {
+        let mut config = GlobalConfig::default();
+        let rate = |m: &str| estimate_cost_usd(m, 1_000_000, 0);
+        // Unset / "latest" base model prices as the current Haiku.
+        assert_eq!(pricing_model(None, &config), callimachus_llm::models::HAIKU);
+        assert!(rate(&pricing_model(Some("latest"), &config)) > 0.0);
+        // Pinned ids pass through.
+        assert_eq!(
+            pricing_model(Some("claude-opus-5-5"), &config),
+            "claude-opus-5-5"
+        );
+        // Tiering on: the default tier's family decides.
+        config.model_tiers.enabled = true;
+        assert_eq!(
+            pricing_model(None, &config),
+            callimachus_llm::models::SONNET
+        );
     }
 }

@@ -5,7 +5,9 @@ use callimachus_llm::{EmbeddingProvider, LlmProvider};
 use crate::{
     adapter::SourceAdapter,
     indexing::{
-        change_detector::ChangeSet, contract_pass, embed_pass, pipeline::IndexOptions,
+        change_detector::ChangeSet,
+        contract_pass, embed_pass,
+        pipeline::{IndexOptions, build_tier_providers, resolve_run_models},
         purpose_pass, semantic_pass, structure_pass, summarize_pass, theme_pass,
     },
     storage::StorageBackend,
@@ -47,6 +49,14 @@ pub async fn run(
     opts: &IndexOptions,
 ) -> anyhow::Result<ReindexStats> {
     let mut stats = ReindexStats::default();
+
+    // Resolve `"latest"` models and build per-tier providers exactly as the
+    // full pipeline does. Without this, `calli reindex` / `calli watch` would
+    // send the literal id "latest" and every call would be rejected.
+    let mut resolved_opts = opts.clone();
+    let llm = &resolve_run_models(llm, &mut resolved_opts).await?;
+    let opts = &resolved_opts;
+    let tiers = build_tier_providers(Arc::clone(llm), &opts.tier_config);
 
     // ── 1. Re-chunk from the corpus source ROOT and compute orphans ───────────
     //
@@ -139,17 +149,13 @@ pub async fn run(
         opts,
     )
     .await?;
-    // For reindex, pass the same provider for all tiers (tier routing is controlled by
-    // IndexOptions::tier_config; build_tier_providers is handled by the main pipeline).
-    // Here we simply pass llm for all three tiers so the pass compiles — the router
-    // inside the pass will still route per entity using opts.tier_config.
     summarize_pass::run(
         Arc::clone(db),
         corpus,
         Arc::clone(adapter),
-        Arc::clone(llm),
-        Arc::clone(llm),
-        Arc::clone(llm),
+        Arc::clone(&tiers.haiku),
+        Arc::clone(&tiers.sonnet),
+        Arc::clone(&tiers.opus),
         opts,
     )
     .await?;
@@ -183,9 +189,9 @@ pub async fn run(
         Arc::clone(db),
         corpus,
         Arc::clone(adapter),
-        Arc::clone(llm),
-        Arc::clone(llm),
-        Arc::clone(llm),
+        Arc::clone(&tiers.haiku),
+        Arc::clone(&tiers.sonnet),
+        Arc::clone(&tiers.opus),
         opts,
     )
     .await?;
@@ -193,9 +199,9 @@ pub async fn run(
         Arc::clone(db),
         corpus,
         Arc::clone(adapter),
-        Arc::clone(llm),
-        Arc::clone(llm),
-        Arc::clone(llm),
+        Arc::clone(&tiers.haiku),
+        Arc::clone(&tiers.sonnet),
+        Arc::clone(&tiers.opus),
         opts,
     )
     .await?;
@@ -253,12 +259,15 @@ mod tests {
     struct FakeAdapter {
         /// Content returned per call (rotates through the vec by path).
         content: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        /// `llm.name()` of every provider handed to an LLM-taking method.
+        seen_llms: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeAdapter {
         fn new() -> Self {
             Self {
                 content: std::sync::Mutex::new(Default::default()),
+                seen_llms: std::sync::Mutex::new(Vec::new()),
             }
         }
         fn set_content(&self, path: &str, content: &str) {
@@ -327,17 +336,19 @@ mod tests {
         async fn summarize(
             &self,
             _chunk: &Chunk,
-            _llm: &dyn callimachus_llm::LlmProvider,
+            llm: &dyn callimachus_llm::LlmProvider,
             _depth: &str,
         ) -> anyhow::Result<Option<String>> {
+            self.seen_llms.lock().unwrap().push(llm.name().to_string());
             Ok(Some("[test summary]".to_string()))
         }
 
         async fn resolve_aliases(
             &self,
             _entities: &[Entity],
-            _llm: &dyn callimachus_llm::LlmProvider,
+            llm: &dyn callimachus_llm::LlmProvider,
         ) -> anyhow::Result<Vec<EntityMerge>> {
+            self.seen_llms.lock().unwrap().push(llm.name().to_string());
             Ok(vec![])
         }
 
@@ -507,5 +518,119 @@ mod tests {
         // Correction should still be in the DB.
         let corrections = db.correction_list(&corpus.id).unwrap();
         assert_eq!(corrections.len(), 1, "correction should survive reindex");
+    }
+
+    // ── "latest" resolution (shared by `calli reindex` and `calli watch`) ─────
+
+    /// Anthropic-like provider whose model starts as `"latest"`, with a canned
+    /// Models API. Like the real provider, it refuses to complete unresolved.
+    struct LatestProvider {
+        model: String,
+        list_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for LatestProvider {
+        async fn complete(
+            &self,
+            _req: callimachus_llm::CompletionRequest,
+        ) -> callimachus_llm::error::Result<callimachus_llm::CompletionResponse> {
+            assert_ne!(self.model, "latest", "model \"latest\" was not resolved");
+            Ok(callimachus_llm::CompletionResponse {
+                text: "ok".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                model_used: self.model.clone(),
+            })
+        }
+        fn name(&self) -> &str {
+            &self.model
+        }
+        fn supports_parallel(&self) -> bool {
+            true
+        }
+        fn usage(&self) -> callimachus_llm::ProviderUsage {
+            Default::default()
+        }
+        fn reset_usage(&self) {}
+        fn with_model_override(&self, model: &str) -> Option<Arc<dyn LlmProvider>> {
+            Some(Arc::new(LatestProvider {
+                model: model.to_string(),
+                list_calls: Arc::clone(&self.list_calls),
+            }))
+        }
+        async fn list_models(
+            &self,
+        ) -> Option<callimachus_llm::error::Result<Vec<callimachus_llm::models::ModelInfo>>>
+        {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Ok([
+                callimachus_llm::models::HAIKU,
+                callimachus_llm::models::SONNET,
+                callimachus_llm::models::OPUS,
+            ]
+            .iter()
+            .map(|id| callimachus_llm::models::ModelInfo {
+                id: id.to_string(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .collect()))
+        }
+    }
+
+    async fn reindex_with_latest(opts: IndexOptions) -> (Vec<String>, usize) {
+        let (db, corpus, adapter) = setup();
+        adapter.set_content("/tmp/test-source", "content");
+        full_index(Arc::clone(&db), &corpus, Arc::clone(&adapter)).await;
+        adapter.seen_llms.lock().unwrap().clear();
+        let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm: Arc<dyn LlmProvider> = Arc::new(LatestProvider {
+            model: "latest".into(),
+            list_calls: Arc::clone(&list_calls),
+        });
+        let cs = ChangeSet {
+            changed_paths: vec!["/tmp/test-source".to_string()],
+            ..Default::default()
+        };
+        run(
+            &db,
+            &corpus,
+            &(Arc::clone(&adapter) as Arc<dyn SourceAdapter>),
+            &llm,
+            None,
+            &cs,
+            &opts,
+        )
+        .await
+        .unwrap();
+        let seen = adapter.seen_llms.lock().unwrap().clone();
+        (seen, list_calls.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn default_options_resolve_latest_before_any_call() {
+        let (seen, list_calls) = reindex_with_latest(IndexOptions::default()).await;
+        assert!(list_calls > 0, "Models API was never consulted");
+        assert!(seen.iter().all(|n| n != "latest"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn tiered_options_resolve_latest_per_tier() {
+        let mut opts = IndexOptions::default();
+        opts.tier_config.enabled = true;
+        let (seen, list_calls) = reindex_with_latest(opts).await;
+        assert!(list_calls > 0);
+        assert!(seen.iter().all(|n| n != "latest"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_does_not_touch_the_models_api() {
+        let opts = IndexOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let (_, list_calls) = reindex_with_latest(opts).await;
+        assert_eq!(list_calls, 0);
     }
 }

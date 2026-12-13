@@ -48,6 +48,7 @@ pub async fn run(
         WatcherConfig {
             debounce_ms,
             concurrency: None,
+            tier_config: config.model_tiers.clone(),
         },
     );
 
