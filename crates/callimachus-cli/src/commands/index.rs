@@ -119,6 +119,10 @@ pub async fn run(
     if result.cost_usd > 0.0 {
         println!("  Cost:     ${:.4}", result.cost_usd);
     }
+    if !result.models_in_use.is_empty() {
+        println!("  Models:   {}", result.models_in_use.join(", "));
+    }
+    println!("  LLM:      {}", result.llm_outcome_line());
     for run in &result.runs {
         let status_icon = match run.status.as_str() {
             "completed" => "✓",
@@ -269,6 +273,7 @@ pub fn resolve_provider(
             api_key: config.llm.api_key.clone(),
             model: config.llm.model.clone(),
             effort: config.llm.effort.clone(),
+            thinking: config.llm.thinking.clone(),
             max_parallel_calls: None,
         }),
         Some("claude-code") | Some("claude_code") => {
@@ -292,6 +297,7 @@ pub fn resolve_provider(
                     api_key: Some(key),
                     model: config.llm.model.clone(),
                     effort: config.llm.effort.clone(),
+                    thinking: config.llm.thinking.clone(),
                     max_parallel_calls: None,
                 })
             } else {

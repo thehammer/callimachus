@@ -13,9 +13,10 @@ pub enum LlmError {
     ApiError { status: u16, message: String },
 
     #[error(
-        "response truncated: stop_reason=max_tokens with no text (max_tokens={max_tokens}); thinking likely consumed the budget — raise max_tokens"
+        "response truncated: stop_reason=max_tokens with no text (model={model}, max_tokens={max_tokens}); thinking likely consumed the budget — raise max_tokens"
     )]
     MaxTokensExhausted {
+        model: String,
         max_tokens: u32,
         input_tokens: u32,
         output_tokens: u32,

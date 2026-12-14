@@ -27,6 +27,89 @@ pub const LATEST: &str = "latest";
 /// (`temperature`) and runs adaptive thinking by default.
 const FIRST_RESTRICTED_GENERATION: u32 = 5;
 
+/// Extra output tokens added on top of the requested `max_tokens` for
+/// generation-5+ models whose thinking can't be turned off, so thinking can't
+/// starve the answer. Unused budget isn't billed.
+pub const THINKING_HEADROOM: u32 = 8000;
+
+/// How the Anthropic provider treats thinking on generation-5+ models
+/// (`[llm] thinking`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingMode {
+    /// Send nothing extra: the API's adaptive thinking, and the request's
+    /// `max_tokens` as-is (starvable by small budgets).
+    Auto,
+    /// Turn thinking off where the API allows it; otherwise add
+    /// [`THINKING_HEADROOM`]. The default.
+    #[default]
+    OffWhenPossible,
+    /// Keep adaptive thinking and add [`THINKING_HEADROOM`].
+    On,
+}
+
+impl ThinkingMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "off-when-possible" => Ok(Self::OffWhenPossible),
+            "on" => Ok(Self::On),
+            other => Err(LlmError::Other(format!(
+                "unknown thinking mode '{other}'; use: auto, off-when-possible, on"
+            ))),
+        }
+    }
+}
+
+/// What to send so a request's `max_tokens` stays the budget for the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkingPlan {
+    /// The `thinking.type` to send (the only field), or `None` to send no
+    /// `thinking` param.
+    pub thinking_type: Option<&'static str>,
+    /// Tokens added to the requested `max_tokens`.
+    pub headroom: u32,
+}
+
+/// Family policy table for generation-5+ models (older models are untouched).
+///
+/// * Haiku: `thinking: disabled` (400-free at effort `high` or below).
+/// * Sonnet: `disabled` 400s; `between_tools` means no thinking without tools
+///   (effort `high` or below, no sibling fields).
+/// * Opus and any other gen-5+ model: thinking can't be disabled, so headroom.
+///
+/// Effort above `high` can't carry either switch, so it falls back to headroom.
+pub fn thinking_plan(model: &str, mode: ThinkingMode, effort: Option<&str>) -> ThinkingPlan {
+    const NONE: ThinkingPlan = ThinkingPlan {
+        thinking_type: None,
+        headroom: 0,
+    };
+    const HEADROOM: ThinkingPlan = ThinkingPlan {
+        thinking_type: None,
+        headroom: THINKING_HEADROOM,
+    };
+    if !is_restricted_generation(model) {
+        return NONE;
+    }
+    match mode {
+        ThinkingMode::Auto => NONE,
+        ThinkingMode::On => HEADROOM,
+        ThinkingMode::OffWhenPossible => {
+            let switchable = matches!(effort, Some("low" | "medium" | "high"));
+            match Family::of(model) {
+                Some(Family::Haiku) if switchable => ThinkingPlan {
+                    thinking_type: Some("disabled"),
+                    headroom: 0,
+                },
+                Some(Family::Sonnet) if switchable => ThinkingPlan {
+                    thinking_type: Some("between_tools"),
+                    headroom: 0,
+                },
+                _ => HEADROOM,
+            }
+        }
+    }
+}
+
 /// A model family that `"latest"` can resolve within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -167,8 +250,8 @@ pub async fn resolve_tier_models(
     for i in 0..3 {
         out[i] = resolve_one(configured[i], families[i], &models)?;
         if configured[i] == LATEST {
-            tracing::info!(
-                "[pipeline] resolved {} \"latest\" → {}",
+            tracing::warn!(
+                "[pipeline] resolved latest:{} → {}",
                 families[i].as_str(),
                 out[i]
             );
@@ -205,7 +288,7 @@ pub async fn resolve_single_model(
         Ok(models) => {
             let id = resolve_one(configured, family, &models)?;
             if configured == LATEST {
-                tracing::info!("[pipeline] resolved base model \"latest\" → {id}");
+                tracing::warn!("[pipeline] resolved latest:haiku (base model) → {id}");
                 return Ok(Some(id));
             }
         }

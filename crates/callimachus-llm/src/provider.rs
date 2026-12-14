@@ -211,4 +211,14 @@ pub struct ProviderUsage {
     /// subscription calls are not billed, so `cost_usd` stays 0.
     pub equivalent_cost_usd: f64,
     pub calls: u64,
+    /// Calls that ended `max_tokens` with no text (`MaxTokensExhausted`).
+    pub truncated_calls: u64,
+    /// Calls the model refused (`Refused`).
+    pub refused_calls: u64,
+    /// Calls that failed outright (transport error, 4xx/5xx, exhausted retries).
+    pub failed_calls: u64,
+    /// Whether this provider counts call outcomes at all. When false,
+    /// `calls`/`failed_calls`/`truncated_calls`/`refused_calls` are not
+    /// meaningful and summaries should print `n/a`.
+    pub tracks_outcomes: bool,
 }

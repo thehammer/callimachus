@@ -7,6 +7,7 @@ use crate::{
     dry_run::DryRunProvider,
     embedding::EmbeddingProvider,
     error::{LlmError, Result},
+    models::ThinkingMode,
     provider::LlmProvider,
     voyage::VoyageEmbeddingProvider,
 };
@@ -19,6 +20,8 @@ pub enum ProviderConfig {
         model: Option<String>,
         /// `output_config.effort` for generation-5+ models; `None` → per-family default.
         effort: Option<String>,
+        /// `"auto" | "off-when-possible" | "on"`; `None` → `off-when-possible`.
+        thinking: Option<String>,
         #[allow(dead_code)]
         max_parallel_calls: Option<u32>,
     },
@@ -44,6 +47,7 @@ pub fn auto_detect() -> Result<ProviderConfig> {
             api_key: None,
             model: None,
             effort: None,
+            thinking: None,
             max_parallel_calls: None,
         });
     }
@@ -87,13 +91,17 @@ fn anthropic_provider(
     key: String,
     model: Option<String>,
     effort: Option<String>,
+    thinking: Option<String>,
     base_url: Option<String>,
-) -> AnthropicApiProvider {
-    let provider = AnthropicApiProvider::new(key, model, base_url);
-    match effort {
-        Some(effort) => provider.with_effort(effort),
-        None => provider,
+) -> Result<AnthropicApiProvider> {
+    let mut provider = AnthropicApiProvider::new(key, model, base_url);
+    if let Some(effort) = effort {
+        provider = provider.with_effort(effort);
     }
+    if let Some(thinking) = thinking {
+        provider = provider.with_thinking(ThinkingMode::parse(&thinking)?);
+    }
+    Ok(provider)
 }
 
 /// Build a boxed provider from a config.
@@ -103,12 +111,15 @@ pub fn build(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
             api_key,
             model,
             effort,
+            thinking,
             ..
         } => {
             let key = api_key
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
                 .ok_or(LlmError::NoProvider)?;
-            Ok(Box::new(anthropic_provider(key, model, effort, None)))
+            Ok(Box::new(anthropic_provider(
+                key, model, effort, thinking, None,
+            )?))
         }
         ProviderConfig::ClaudeCode {
             claude_bin,
@@ -267,6 +278,7 @@ mod tests {
             api_key: None,
             model: None,
             effort: None,
+            thinking: None,
             max_parallel_calls: None,
         });
         let err = result
@@ -293,8 +305,10 @@ mod tests {
             "k".into(),
             Some("claude-sonnet-5-5".into()),
             Some("high".into()),
+            None,
             Some(server.uri()),
-        );
+        )
+        .unwrap();
         provider
             .complete(crate::CompletionRequest {
                 prompt: "hi".into(),
@@ -305,5 +319,51 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(body["output_config"]["effort"], "high");
+    }
+
+    async fn body_for_thinking(thinking: &str) -> serde_json::Value {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_test", "type": "message", "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "model": "claude-haiku-5-5",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+        let provider = anthropic_provider(
+            "k".into(),
+            Some("claude-haiku-5-5".into()),
+            None,
+            Some(thinking.into()),
+            Some(server.uri()),
+        )
+        .unwrap();
+        provider
+            .complete(crate::CompletionRequest {
+                prompt: "hi".into(),
+                max_tokens: Some(600),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn configured_thinking_on_changes_the_request() {
+        let body = body_for_thinking("on").await;
+        assert!(body.get("thinking").is_none(), "adaptive thinking kept");
+        assert_eq!(body["max_tokens"], 600 + crate::models::THINKING_HEADROOM);
+    }
+
+    #[tokio::test]
+    async fn configured_thinking_off_when_possible_is_the_default_plan() {
+        let body = body_for_thinking("off-when-possible").await;
+        assert_eq!(body["thinking"], serde_json::json!({ "type": "disabled" }));
+        assert_eq!(body["max_tokens"], 600);
     }
 }
