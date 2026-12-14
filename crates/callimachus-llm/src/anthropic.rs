@@ -1493,9 +1493,6 @@ mod tests {
             p.budget.inflight_tokens(family)
         };
         let (_, reserved) = tokio::join!(p.complete(r), observe);
-        let est = |max| p.budget.estimator().estimate(&key, "hi", max);
-        let expected =
-            est(600 + models::thinking_plan(model, ThinkingMode::default(), None).headroom);
         (reserved, expected)
     }
 
