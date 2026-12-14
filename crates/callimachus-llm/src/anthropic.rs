@@ -7,7 +7,7 @@ use crate::{
     budget::{ModelFamily, TokenBudget, model_family_of},
     concurrency::{AdaptiveLimiter, ConcurrencyStats, RateLimitSnapshot},
     error::{LlmError, Result},
-    models::{self, Family, ModelInfo},
+    models::{self, Family, ModelInfo, ThinkingMode},
     pricing,
     provider::{CompletionRequest, CompletionResponse, LlmProvider, ProviderUsage},
 };
@@ -15,8 +15,9 @@ use crate::{
 /// Resolved to the newest Haiku before any request is sent (see
 /// `models::resolve_single_model`); never sent to the API as-is.
 const DEFAULT_MODEL: &str = models::LATEST;
-/// Generous because 5.x models run adaptive thinking, which consumes
-/// `max_tokens`. Requests are non-streaming.
+/// Used when a request sets no `max_tokens`. Requests that set a small budget
+/// are protected from thinking by [`models::thinking_plan`]. Requests are
+/// non-streaming.
 const DEFAULT_MAX_TOKENS: u32 = 16000;
 /// Page size for `GET /v1/models` (the API maximum).
 const MODELS_PAGE_LIMIT: u32 = 1000;
@@ -33,6 +34,8 @@ pub struct AnthropicApiProvider {
     default_model: String,
     /// Explicit `output_config.effort`; `None` picks a per-family default.
     effort: Option<String>,
+    /// How thinking is handled on generation-5+ models; see [`models::thinking_plan`].
+    thinking: ThinkingMode,
     usage: Arc<Mutex<ProviderUsage>>,
     /// Shared fixed safety-cap limiter.
     limiter: Arc<AdaptiveLimiter>,
@@ -74,6 +77,7 @@ impl AnthropicApiProvider {
                 .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string()),
             default_model: model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             effort: None,
+            thinking: ThinkingMode::default(),
             usage: Arc::new(Mutex::new(ProviderUsage::default())),
             limiter: Arc::new(AdaptiveLimiter::new_fixed(SAFETY_CAP, "anthropic")),
             budget: Arc::new(TokenBudget::new("anthropic")),
@@ -94,6 +98,7 @@ impl AnthropicApiProvider {
             base_url: self.base_url.clone(),
             default_model: model.into(),
             effort: self.effort.clone(),
+            thinking: self.thinking,
             usage: Arc::clone(&self.usage),
             limiter: Arc::clone(&self.limiter),
             budget: Arc::clone(&self.budget),
@@ -104,6 +109,13 @@ impl AnthropicApiProvider {
     /// generation-5+ models. Default: `medium` for Opus, `low` for Haiku/Sonnet.
     pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = Some(effort.into());
+        self
+    }
+
+    /// Override the thinking policy (`[llm] thinking`). Default: off when
+    /// possible, headroom otherwise.
+    pub fn with_thinking(mut self, thinking: ThinkingMode) -> Self {
+        self.thinking = thinking;
         self
     }
 
@@ -197,6 +209,18 @@ struct ApiRequest {
     /// Only sent for generation-5+ models; see [`AnthropicApiProvider::effort_for`].
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<OutputConfig>,
+    /// Only sent where the API allows switching thinking off; see
+    /// [`models::thinking_plan`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Thinking>,
+}
+
+/// `thinking` param. Deliberately carries no fields besides `type`:
+/// `between_tools` is rejected with any sibling.
+#[derive(Serialize)]
+struct Thinking {
+    #[serde(rename = "type")]
+    kind: &'static str,
 }
 
 #[derive(Serialize)]
@@ -260,7 +284,11 @@ impl LlmProvider for AnthropicApiProvider {
                     .into(),
             ));
         }
-        let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        let requested_max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        let effort = self.effort_for(&model);
+        let plan = models::thinking_plan(&model, self.thinking, effort.as_deref());
+        // The request's budget is for the answer; headroom covers thinking.
+        let max_tokens = requested_max_tokens.saturating_add(plan.headroom);
         let family = model_family_of(&model);
         let key = EstimatorKey::new(req.kind.clone(), req.pass.clone());
 
@@ -275,9 +303,8 @@ impl LlmProvider for AnthropicApiProvider {
             temperature: req
                 .temperature
                 .filter(|_| !models::is_restricted_generation(&model)),
-            output_config: self
-                .effort_for(&model)
-                .map(|effort| OutputConfig { effort }),
+            output_config: effort.map(|effort| OutputConfig { effort }),
+            thinking: plan.thinking_type.map(|kind| Thinking { kind }),
         };
 
         let mut last_err = LlmError::Other("no attempts made".to_string());
@@ -287,7 +314,7 @@ impl LlmProvider for AnthropicApiProvider {
             // The reservation is released (refunded) on error; settled on success.
             let reservation = self
                 .budget
-                .reserve(family, key.clone(), &req.prompt, max_tokens)
+                .reserve(family, key.clone(), &req.prompt, requested_max_tokens)
                 .await;
             let _permit = self.limiter.acquire().await;
 
@@ -340,13 +367,16 @@ impl LlmProvider for AnthropicApiProvider {
                 // Billed either way; but never hand back an empty string as a result.
                 match api_resp.stop_reason.as_deref() {
                     Some("refusal") => {
+                        self.usage.lock().unwrap().refused_calls += 1;
                         return Err(LlmError::Refused {
                             input_tokens: api_resp.usage.input_tokens,
                             output_tokens: api_resp.usage.output_tokens,
                         });
                     }
                     Some("max_tokens") if text.is_empty() => {
+                        self.usage.lock().unwrap().truncated_calls += 1;
                         return Err(LlmError::MaxTokensExhausted {
+                            model: model.clone(),
                             max_tokens,
                             input_tokens: api_resp.usage.input_tokens,
                             output_tokens: api_resp.usage.output_tokens,
@@ -788,6 +818,7 @@ mod tests {
             base_url: server.uri(),
             default_model: models::HAIKU.to_string(),
             effort: None,
+            thinking: ThinkingMode::default(),
             usage: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::provider::ProviderUsage::default(),
             )),
@@ -1066,6 +1097,7 @@ mod tests {
             matches!(
                 err,
                 LlmError::MaxTokensExhausted {
+                    model: _,
                     max_tokens: 16000,
                     input_tokens: 1,
                     output_tokens: 16000
@@ -1074,6 +1106,8 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("max_tokens"));
+        assert!(err.to_string().contains("claude-haiku-5-5"), "{err}");
+        assert_eq!(p.usage().truncated_calls, 1);
     }
 
     #[tokio::test]
@@ -1084,6 +1118,104 @@ mod tests {
         mock_ok(&server, body).await;
         let p = provider_with_base_url(&server.uri());
         assert_eq!(p.complete(req("hi")).await.unwrap().text, "partial");
+    }
+
+    /// Send one `max_tokens=600` request to `model` and return the wire body.
+    async fn small_budget_body(
+        model: &str,
+        thinking: Option<ThinkingMode>,
+        effort: Option<&str>,
+    ) -> serde_json::Value {
+        let server = MockServer::start().await;
+        mock_ok(&server, make_success_body("ok", model)).await;
+        let mut p = provider_with_base_url(&server.uri()).with_model(model);
+        if let Some(t) = thinking {
+            p = p.with_thinking(t);
+        }
+        if let Some(e) = effort {
+            p = p.with_effort(e);
+        }
+        let mut r = req("hi");
+        r.max_tokens = Some(600);
+        p.complete(r).await.unwrap();
+        sent_body(&server).await
+    }
+
+    #[tokio::test]
+    async fn small_budget_thinking_shape_per_family() {
+        let headroom = models::THINKING_HEADROOM;
+        // (model, expected thinking field, expected max_tokens)
+        let cases = [
+            ("claude-haiku-5-5", Some("disabled"), 600),
+            ("claude-sonnet-5-5", Some("between_tools"), 600),
+            ("claude-opus-5-5", None, 600 + headroom),
+            ("claude-opus-5-6", None, 600 + headroom),
+            ("claude-fable-5-0", None, 600 + headroom),
+            ("claude-haiku-4-5", None, 600),
+            ("claude-sonnet-4-6", None, 600),
+        ];
+        for (model, thinking, max_tokens) in cases {
+            let body = small_budget_body(model, None, None).await;
+            match thinking {
+                Some(t) => assert_eq!(
+                    body["thinking"],
+                    serde_json::json!({ "type": t }),
+                    "{model}"
+                ),
+                None => assert!(body.get("thinking").is_none(), "{model}: {body}"),
+            }
+            assert_eq!(body["max_tokens"], max_tokens, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn between_tools_has_no_sibling_fields() {
+        let body = small_budget_body("claude-sonnet-5-5", None, None).await;
+        let obj = body["thinking"].as_object().unwrap();
+        assert_eq!(obj.len(), 1, "{obj:?}");
+        assert_eq!(obj["type"], "between_tools");
+    }
+
+    #[tokio::test]
+    async fn effort_above_high_falls_back_to_headroom() {
+        let body = small_budget_body("claude-haiku-5-5", None, Some("max")).await;
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 600 + models::THINKING_HEADROOM);
+    }
+
+    #[tokio::test]
+    async fn thinking_on_keeps_adaptive_and_adds_headroom() {
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] {
+            let body = small_budget_body(model, Some(ThinkingMode::On), None).await;
+            assert!(body.get("thinking").is_none(), "{model}");
+            assert_eq!(
+                body["max_tokens"],
+                600 + models::THINKING_HEADROOM,
+                "{model}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn thinking_auto_is_unchanged_and_old_models_ignore_on() {
+        let body = small_budget_body("claude-sonnet-5-5", Some(ThinkingMode::Auto), None).await;
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 600);
+        let body = small_budget_body("claude-sonnet-4-6", Some(ThinkingMode::On), None).await;
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 600);
+    }
+
+    #[tokio::test]
+    async fn refusal_and_truncation_are_counted() {
+        let server = MockServer::start().await;
+        let mut body = make_success_body("", "claude-haiku-5-5");
+        body["stop_reason"] = "refusal".into();
+        mock_ok(&server, body).await;
+        let p = provider_with_base_url(&server.uri());
+        p.complete(req("hi")).await.unwrap_err();
+        let u = p.usage();
+        assert_eq!((u.refused_calls, u.truncated_calls), (1, 0));
     }
 
     #[tokio::test]

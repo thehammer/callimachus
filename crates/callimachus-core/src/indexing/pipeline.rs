@@ -338,6 +338,25 @@ pub struct IndexResult {
     pub estimates: Vec<PassEstimate>,
     /// Non-LLM passes an `--estimate` run skipped because it writes nothing.
     pub estimate_skipped: Vec<String>,
+    /// LLM calls made by this run.
+    pub llm_calls: u64,
+    /// Calls that ended `max_tokens` with no text. Mass truncation shows here.
+    pub truncated_calls: u64,
+    /// Calls the model refused.
+    pub refused_calls: u64,
+    /// Models this run used (resolved ids), for the "models in use" line.
+    pub models_in_use: Vec<String>,
+}
+
+impl IndexResult {
+    /// One-line summary of LLM call outcomes, e.g.
+    /// `llm calls=120 truncated(max_tokens)=0 refused=0`.
+    pub fn llm_outcome_line(&self) -> String {
+        format!(
+            "llm calls={} truncated(max_tokens)={} refused={}",
+            self.llm_calls, self.truncated_calls, self.refused_calls
+        )
+    }
 }
 
 /// What one LLM pass would cost, measured from the provider's estimated usage.
@@ -424,6 +443,21 @@ impl IndexPipeline {
         // staleness) before building providers.
         let mut opts = opts;
         let base_llm = resolve_run_models(&self.llm, &mut opts).await?;
+        let usage_at_start = base_llm.usage();
+        if !opts.dry_run && !opts.estimate {
+            let models = if opts.tier_config.enabled {
+                vec![
+                    opts.tier_config.haiku_model.clone(),
+                    opts.tier_config.sonnet_model.clone(),
+                    opts.tier_config.opus_model.clone(),
+                ]
+            } else {
+                vec![base_llm.name().to_string()]
+            };
+            // WARN: the CLI's default log level is `warn`, so INFO is invisible.
+            tracing::warn!("[pipeline] models in use: {}", models.join(", "));
+            result.models_in_use = models;
+        }
 
         // Build tier providers once for the whole run.
         let mut tiers = build_tier_providers(Arc::clone(&base_llm), &opts.tier_config);
@@ -769,6 +803,23 @@ impl IndexPipeline {
                 tracing::warn!("[{pass}] stopped: {reason}; skipping remaining passes");
                 result.stopped_reason = Some(reason);
                 break;
+            }
+        }
+
+        // Per-run LLM outcome counters (shared across tier providers).
+        let usage_now = base_llm.usage();
+        result.llm_calls = usage_now.calls.saturating_sub(usage_at_start.calls);
+        result.truncated_calls = usage_now
+            .truncated_calls
+            .saturating_sub(usage_at_start.truncated_calls);
+        result.refused_calls = usage_now
+            .refused_calls
+            .saturating_sub(usage_at_start.refused_calls);
+        if !opts_local.dry_run && !opts_local.estimate {
+            if result.truncated_calls > 0 || result.refused_calls > 0 {
+                tracing::warn!("[pipeline] run summary: {}", result.llm_outcome_line());
+            } else {
+                tracing::info!("[pipeline] run summary: {}", result.llm_outcome_line());
             }
         }
 

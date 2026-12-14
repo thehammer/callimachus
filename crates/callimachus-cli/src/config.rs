@@ -99,6 +99,13 @@ pub struct LlmConfig {
     /// provider (which has its own `[llm.claude_code] effort`).
     #[serde(default)]
     pub effort: Option<String>,
+    /// Thinking policy for Claude 5+ models on the Anthropic API:
+    /// `"auto"` (API default, no headroom), `"off-when-possible"` (default:
+    /// thinking off for Haiku/Sonnet, headroom for Opus) or `"on"` (adaptive
+    /// thinking plus headroom). A request's `max_tokens` stays the budget for
+    /// the answer.
+    #[serde(default)]
+    pub thinking: Option<String>,
     /// Options for the `claude-code` (subscription) provider.
     #[serde(default)]
     pub claude_code: ClaudeCodeConfig,

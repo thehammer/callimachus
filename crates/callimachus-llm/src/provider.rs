@@ -211,4 +211,8 @@ pub struct ProviderUsage {
     /// subscription calls are not billed, so `cost_usd` stays 0.
     pub equivalent_cost_usd: f64,
     pub calls: u64,
+    /// Calls that ended `max_tokens` with no text (`MaxTokensExhausted`).
+    pub truncated_calls: u64,
+    /// Calls the model refused (`Refused`).
+    pub refused_calls: u64,
 }

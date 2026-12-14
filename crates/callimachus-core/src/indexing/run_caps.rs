@@ -269,6 +269,7 @@ mod tests {
             _req: CompletionRequest,
         ) -> callimachus_llm::error::Result<CompletionResponse> {
             Err(LlmError::MaxTokensExhausted {
+                model: "test".into(),
                 max_tokens: 100,
                 input_tokens: 40,
                 output_tokens: 100,

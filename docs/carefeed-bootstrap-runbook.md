@@ -59,6 +59,11 @@ default = "sonnet"
 Optionally set `effort = "low"` under `[llm]` (Claude 5+ `output_config.effort`; default `low` for
 Haiku/Sonnet, `medium` for Opus).
 
+Set `thinking` under `[llm]` to control thinking on Claude 5+ models: `"off-when-possible"` (default: Haiku and
+Sonnet get thinking switched off, Opus gets 8000 tokens of headroom on top of each request's `max_tokens`),
+`"on"` (adaptive thinking plus headroom) or `"auto"` (API default, no headroom). Small-budget passes depend on this:
+with thinking on and no headroom, a 500-token request can end before any text is written.
+
 **Default is `"latest"`:** each tier (and, with `[model_tiers]` disabled, the single `[llm].model`, which
 means newest Haiku) resolves once per run to the newest `claude-{family}-*` model from the Models API; the
 resolved id is logged and recorded in artifacts (never `"latest"`). Resolution failure (network, auth, no

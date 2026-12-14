@@ -7,6 +7,7 @@ use crate::{
     dry_run::DryRunProvider,
     embedding::EmbeddingProvider,
     error::{LlmError, Result},
+    models::ThinkingMode,
     provider::LlmProvider,
     voyage::VoyageEmbeddingProvider,
 };
@@ -19,6 +20,8 @@ pub enum ProviderConfig {
         model: Option<String>,
         /// `output_config.effort` for generation-5+ models; `None` → per-family default.
         effort: Option<String>,
+        /// `"auto" | "off-when-possible" | "on"`; `None` → `off-when-possible`.
+        thinking: Option<String>,
         #[allow(dead_code)]
         max_parallel_calls: Option<u32>,
     },
@@ -44,6 +47,7 @@ pub fn auto_detect() -> Result<ProviderConfig> {
             api_key: None,
             model: None,
             effort: None,
+            thinking: None,
             max_parallel_calls: None,
         });
     }
@@ -87,13 +91,17 @@ fn anthropic_provider(
     key: String,
     model: Option<String>,
     effort: Option<String>,
+    thinking: Option<String>,
     base_url: Option<String>,
-) -> AnthropicApiProvider {
-    let provider = AnthropicApiProvider::new(key, model, base_url);
-    match effort {
-        Some(effort) => provider.with_effort(effort),
-        None => provider,
+) -> Result<AnthropicApiProvider> {
+    let mut provider = AnthropicApiProvider::new(key, model, base_url);
+    if let Some(effort) = effort {
+        provider = provider.with_effort(effort);
     }
+    if let Some(thinking) = thinking {
+        provider = provider.with_thinking(ThinkingMode::parse(&thinking)?);
+    }
+    Ok(provider)
 }
 
 /// Build a boxed provider from a config.
@@ -103,12 +111,15 @@ pub fn build(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
             api_key,
             model,
             effort,
+            thinking,
             ..
         } => {
             let key = api_key
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
                 .ok_or(LlmError::NoProvider)?;
-            Ok(Box::new(anthropic_provider(key, model, effort, None)))
+            Ok(Box::new(anthropic_provider(
+                key, model, effort, thinking, None,
+            )?))
         }
         ProviderConfig::ClaudeCode {
             claude_bin,
@@ -267,6 +278,7 @@ mod tests {
             api_key: None,
             model: None,
             effort: None,
+            thinking: None,
             max_parallel_calls: None,
         });
         let err = result
@@ -293,8 +305,10 @@ mod tests {
             "k".into(),
             Some("claude-sonnet-5-5".into()),
             Some("high".into()),
+            None,
             Some(server.uri()),
-        );
+        )
+        .unwrap();
         provider
             .complete(crate::CompletionRequest {
                 prompt: "hi".into(),
