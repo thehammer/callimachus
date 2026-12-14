@@ -1486,6 +1486,8 @@ mod tests {
         r.max_tokens = Some(600);
         let family = model_family_of(model);
         let key = EstimatorKey::new(r.kind.clone(), r.pass.clone());
+        // Computed up front: completing the call teaches the estimator.
+        let expected = p.budget.estimator().estimate(&key, "hi", sent_max_tokens);
         let observe = async {
             tokio::time::sleep(Duration::from_millis(250)).await;
             p.budget.inflight_tokens(family)
