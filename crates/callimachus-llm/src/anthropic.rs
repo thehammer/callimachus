@@ -1470,7 +1470,7 @@ mod tests {
     }
 
     /// Tokens reserved while one `max_tokens=600` call is in flight.
-    async fn reserved_while_in_flight(model: &str) -> (u64, u64) {
+    async fn reserved_while_in_flight(model: &str, sent_max_tokens: u32) -> (u64, u64) {
         use crate::budget::EstimatorKey;
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1499,10 +1499,11 @@ mod tests {
 
     #[tokio::test]
     async fn reservation_uses_the_sent_max_tokens() {
-        let (reserved, expected) = reserved_while_in_flight("claude-opus-5-5").await;
+        let (reserved, expected) =
+            reserved_while_in_flight("claude-opus-5-5", 600 + models::THINKING_HEADROOM).await;
         assert_eq!(reserved, expected);
         // Haiku sends 600 as-is; Opus's headroom must reserve more.
-        let (haiku, haiku_expected) = reserved_while_in_flight("claude-haiku-5-5").await;
+        let (haiku, haiku_expected) = reserved_while_in_flight("claude-haiku-5-5", 600).await;
         assert_eq!(haiku, haiku_expected);
         assert!(reserved > haiku, "opus {reserved} vs haiku {haiku}");
     }
