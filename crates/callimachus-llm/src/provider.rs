@@ -88,6 +88,15 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// List the models the provider's API offers (Anthropic `GET /v1/models`).
+    ///
+    /// `None` for providers without a Models API (dry-run, Claude Code CLI,
+    /// test doubles): callers skip `"latest"` resolution and the staleness
+    /// check for them.
+    async fn list_models(&self) -> Option<Result<Vec<crate::models::ModelInfo>>> {
+        None
+    }
+
     /// Probe the provider's rate limits so the token budget is seeded for
     /// this model's family before the first real pass begins.
     ///
@@ -135,6 +144,9 @@ impl LlmProvider for Box<dyn LlmProvider> {
     }
     fn reset_usage(&self) {
         (**self).reset_usage()
+    }
+    async fn list_models(&self) -> Option<Result<Vec<crate::models::ModelInfo>>> {
+        (**self).list_models().await
     }
     async fn embed(&self, text: &str) -> Result<Vec<f32>> {
         (**self).embed(text).await

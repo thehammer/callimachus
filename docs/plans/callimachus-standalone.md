@@ -126,7 +126,7 @@ Wraps the Anthropic REST API via `reqwest`. Reads `ANTHROPIC_API_KEY` from the e
 ```toml
 [llm]
 provider = "anthropic-api"
-model = "claude-sonnet-4-5"       # override with any available model
+model = "claude-sonnet-5-5"       # override with any available model
 max_tokens = 2000
 max_parallel_calls = 5            # concurrency cap for indexing passes
 ```
@@ -170,7 +170,7 @@ Stdout is the response text. Stderr is ignored (Claude Code writes diagnostic no
 [llm]
 provider = "claude-code"
 claude_bin = "/usr/local/bin/claude"   # optional; auto-detected from PATH if omitted
-model = "claude-sonnet-4-5"            # optional
+model = "claude-sonnet-5-5"            # optional
 timeout_secs = 120
 ```
 
@@ -571,7 +571,7 @@ Global config at `~/.config/callimachus/config.toml` (XDG). Per-corpus config at
 ```toml
 [llm]
 provider = "anthropic-api"          # or "claude-code"
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-5-5"
 max_parallel_calls = 5
 
 [storage]

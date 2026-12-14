@@ -141,9 +141,9 @@ prerequisite is in place.
    pub struct TierConfig {
        pub enabled: bool,
        pub default: ModelTier,
-       pub haiku_model: String,   // e.g. "claude-haiku-4-5"
-       pub sonnet_model: String,  // e.g. "claude-sonnet-4-5"
-       pub opus_model: String,    // e.g. "claude-opus-4-7"
+       pub haiku_model: String,   // e.g. "claude-haiku-5-5"
+       pub sonnet_model: String,  // e.g. "claude-sonnet-5-5"
+       pub opus_model: String,    // e.g. "claude-opus-5-5"
        pub opus_rules: OpusThresholds,
        pub sonnet_rules: SonnetThresholds,
    }
@@ -214,9 +214,9 @@ prerequisite is in place.
    [model_tiers]
    enabled = true
    default = "sonnet"
-   haiku_model  = "claude-haiku-4-5"
-   sonnet_model = "claude-sonnet-4-5"
-   opus_model   = "claude-opus-4-7"
+   haiku_model  = "claude-haiku-5-5"
+   sonnet_model = "claude-sonnet-5-5"
+   opus_model   = "claude-opus-5-5"
 
    [model_tiers.opus_rules]
    min_in_degree_fallible = 20

@@ -93,6 +93,12 @@ pub struct LlmConfig {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    /// `output_config.effort` for Claude 5+ models on the Anthropic API
+    /// (`"low"`, `"medium"`, `"high"`, ...). Unset → `low` for Haiku/Sonnet,
+    /// `medium` for Opus. Ignored by older models and the `claude-code`
+    /// provider (which has its own `[llm.claude_code] effort`).
+    #[serde(default)]
+    pub effort: Option<String>,
     /// Options for the `claude-code` (subscription) provider.
     #[serde(default)]
     pub claude_code: ClaudeCodeConfig,

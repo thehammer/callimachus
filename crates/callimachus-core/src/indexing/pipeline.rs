@@ -359,6 +359,51 @@ fn is_llm_pass(pass: &Pass) -> bool {
     )
 }
 
+/// Resolve `"latest"` model ids (and check pinned ones for staleness) for a run.
+///
+/// Rewrites `opts.tier_config` with concrete ids and returns the base provider
+/// pinned to the resolved model. Every entry point that builds an Anthropic
+/// provider (`index`, `reindex`, `watch`, ...) must call this before making LLM
+/// calls; the provider rejects an unresolved `"latest"`. Skipped (no network)
+/// for dry-run/estimate runs and providers without a Models API.
+pub async fn resolve_run_models(
+    llm: &Arc<dyn LlmProvider>,
+    opts: &mut IndexOptions,
+) -> anyhow::Result<Arc<dyn LlmProvider>> {
+    let mut base_llm = Arc::clone(llm);
+    if opts.dry_run || opts.estimate {
+        return Ok(base_llm);
+    }
+    if opts.tier_config.enabled {
+        let cfg = &opts.tier_config;
+        let resolved = callimachus_llm::models::resolve_tier_models(
+            llm.as_ref(),
+            [&cfg.haiku_model, &cfg.sonnet_model, &cfg.opus_model],
+        )
+        .await?;
+        if let Some([haiku, sonnet, opus]) = resolved {
+            // The base provider (used for untiered calls) defaults to
+            // "latest" too: pin it to the resolved Haiku.
+            if llm.name() == callimachus_llm::models::LATEST {
+                base_llm = llm.with_model_override(&haiku).unwrap_or(base_llm);
+            }
+            opts.tier_config.haiku_model = haiku;
+            opts.tier_config.sonnet_model = sonnet;
+            opts.tier_config.opus_model = opus;
+        }
+    } else if let Some(id) =
+        // Single-model run: every call goes to the base provider's model, so
+        // that is the one to check for staleness.
+        callimachus_llm::models::resolve_single_model(llm.as_ref(), llm.name())
+                .await?
+    {
+        base_llm = llm
+            .with_model_override(&id)
+            .ok_or_else(|| anyhow::anyhow!("provider cannot switch to resolved model {id}"))?;
+    }
+    Ok(base_llm)
+}
+
 /// The orchestrator.  Runs each requested pass in order, recording a run-log
 /// entry per pass.
 pub struct IndexPipeline {
@@ -375,8 +420,13 @@ impl IndexPipeline {
     pub async fn run(&self, corpus: &Corpus, opts: IndexOptions) -> anyhow::Result<IndexResult> {
         let mut result = IndexResult::default();
 
+        // Resolve `"latest"` tier models once (and check pinned ones for
+        // staleness) before building providers.
+        let mut opts = opts;
+        let base_llm = resolve_run_models(&self.llm, &mut opts).await?;
+
         // Build tier providers once for the whole run.
-        let mut tiers = build_tier_providers(Arc::clone(&self.llm), &opts.tier_config);
+        let mut tiers = build_tier_providers(Arc::clone(&base_llm), &opts.tier_config);
 
         // Opt-in deterministic sampling: wrap each tier so every Layer-2 LLM
         // call is pinned to temperature 0 + a deterministic seed.  Default-off,
@@ -395,7 +445,7 @@ impl IndexPipeline {
 
         // Run caps wrap outermost and share one state across every tier and
         // pass. Nothing is sent in an estimate run, so caps do not apply.
-        let mut llm = Arc::clone(&self.llm);
+        let mut llm = Arc::clone(&base_llm);
         if opts.caps.is_set() && !opts.estimate {
             let state = CapState::new(opts.caps.clone());
             tiers.haiku = CappedProvider::wrap(tiers.haiku, &state);
@@ -414,7 +464,7 @@ impl IndexPipeline {
         };
         tracing::info!(
             "[pipeline] provider = {provider_kind}  base_model = {}",
-            self.llm.name()
+            base_llm.name()
         );
         if opts.tier_config.enabled {
             tracing::info!(
@@ -426,7 +476,7 @@ impl IndexPipeline {
         } else {
             tracing::info!(
                 "[pipeline] tier routing: DISABLED  all entities → {}",
-                self.llm.name()
+                base_llm.name()
             );
         }
         tracing::info!(
@@ -451,7 +501,7 @@ impl IndexPipeline {
         };
         tracing::info!(
             "[pipeline] provider = {provider_kind}  base_model = {}",
-            self.llm.name()
+            base_llm.name()
         );
         if opts.tier_config.enabled {
             tracing::info!(
@@ -463,7 +513,7 @@ impl IndexPipeline {
         } else {
             tracing::info!(
                 "[pipeline] tier routing: DISABLED  all entities → {}",
-                self.llm.name()
+                base_llm.name()
             );
         }
         tracing::info!(
@@ -561,10 +611,10 @@ impl IndexPipeline {
             } else {
                 Some(
                     self.db
-                        .run_start(&corpus.id, &pass.to_string(), Some(self.llm.name()))?,
+                        .run_start(&corpus.id, &pass.to_string(), Some(base_llm.name()))?,
                 )
             };
-            let usage_before = self.llm.usage();
+            let usage_before = base_llm.usage();
 
             tracing::info!("[{}] starting…", pass);
 
@@ -692,7 +742,7 @@ impl IndexPipeline {
                 self.db.run_finish(run_id, run_status, &stats)?;
             }
             if opts_local.estimate && is_llm_pass(pass) {
-                let used = self.llm.usage();
+                let used = base_llm.usage();
                 result.estimates.push(PassEstimate {
                     pass: pass.to_string(),
                     entities: stats.processed + stats.failed,
@@ -952,6 +1002,36 @@ mod tests {
 
         let count = db.chunk_count(&corpus.id).unwrap();
         assert_eq!(count, 0, "dry-run should not write chunks");
+    }
+
+    /// The model check runs in the default (tiering disabled) configuration:
+    /// the base provider's model is validated before any pass starts. A
+    /// `"latest"` base model is resolved via the Models API, and a failed
+    /// resolution fails the run loudly (here: connection refused on a local
+    /// port, so no real network is touched).
+    #[tokio::test]
+    async fn single_model_run_checks_the_base_model() {
+        let (db, corpus) = setup();
+        let pipeline = IndexPipeline {
+            db: db.clone(),
+            adapter: Arc::new(FakeAdapter),
+            llm: Arc::new(callimachus_llm::AnthropicApiProvider::new(
+                "test-key".to_string(),
+                None,
+                Some("http://127.0.0.1:1/v1/messages".to_string()),
+            )),
+            embedder: None,
+        };
+        let opts = IndexOptions {
+            passes: vec![crate::types::Pass::Chunk],
+            ..Default::default()
+        };
+        assert!(!opts.tier_config.enabled);
+        let err = pipeline.run(&corpus, opts).await.unwrap_err();
+        assert!(
+            err.to_string().contains("cannot resolve \"latest\""),
+            "{err}"
+        );
     }
 
     /// When tier routing is enabled and the base provider supports

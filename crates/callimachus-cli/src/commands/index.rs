@@ -268,6 +268,7 @@ pub fn resolve_provider(
         Some("anthropic") | Some("api") => Ok(ProviderConfig::AnthropicApi {
             api_key: config.llm.api_key.clone(),
             model: config.llm.model.clone(),
+            effort: config.llm.effort.clone(),
             max_parallel_calls: None,
         }),
         Some("claude-code") | Some("claude_code") => {
@@ -290,6 +291,7 @@ pub fn resolve_provider(
                 Ok(ProviderConfig::AnthropicApi {
                     api_key: Some(key),
                     model: config.llm.model.clone(),
+                    effort: config.llm.effort.clone(),
                     max_parallel_calls: None,
                 })
             } else {
@@ -366,6 +368,30 @@ mod tests {
 
     use crate::commands::run_control::RunControl;
     use crate::config::GlobalConfig;
+    use callimachus_llm::ProviderConfig;
+
+    #[test]
+    fn llm_effort_from_toml_reaches_the_anthropic_provider_config() {
+        let config: GlobalConfig = toml::from_str(
+            "[llm]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n",
+        )
+        .unwrap();
+        match super::resolve_provider(None, &config).unwrap() {
+            ProviderConfig::AnthropicApi { effort, .. } => {
+                assert_eq!(effort.as_deref(), Some("high"));
+            }
+            other => panic!("expected AnthropicApi, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn llm_effort_defaults_to_unset() {
+        let config: GlobalConfig = toml::from_str("[llm]\nprovider = \"anthropic\"\n").unwrap();
+        match super::resolve_provider(None, &config).unwrap() {
+            ProviderConfig::AnthropicApi { effort, .. } => assert!(effort.is_none()),
+            other => panic!("expected AnthropicApi, got {other:?}"),
+        }
+    }
 
     async fn run_index(
         corpus_id: &str,

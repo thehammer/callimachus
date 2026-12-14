@@ -17,7 +17,7 @@ const MIN_ENTITIES_FOR_THEMES: u64 = 20;
 /// Opt-in corpus-level theme detection pass.
 ///
 /// Only runs when there are at least `MIN_ENTITIES_FOR_THEMES` entities
-/// in the corpus. Uses `claude-sonnet-4-5` via the adapter's `extract_themes`.
+/// in the corpus. Uses the configured Sonnet-tier model via the adapter's `extract_themes`.
 pub async fn run(
     db: Arc<dyn StorageBackend>,
     corpus: &Corpus,
