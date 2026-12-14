@@ -50,6 +50,7 @@ impl LlmProvider for AlwaysTruncated {
         ProviderUsage {
             calls: n,
             truncated_calls: n,
+            tracks_outcomes: true,
             ..ProviderUsage::default()
         }
     }
@@ -192,6 +193,6 @@ async fn run_result_counts_truncated_calls() {
     assert_eq!(result.refused_calls, 0);
     assert_eq!(
         result.llm_outcome_line(),
-        "llm calls=4 truncated(max_tokens)=4 refused=0"
+        "llm calls=4 ok, 0 failed, truncated=4, refused=0"
     );
 }

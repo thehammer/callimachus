@@ -467,6 +467,15 @@ impl TokenBudget {
     }
 
     /// Label passed at construction (used in log messages).
+    #[cfg(test)]
+    pub(crate) fn inflight_tokens(&self, family: ModelFamily) -> u64 {
+        let state = self.inner.lock().unwrap();
+        state
+            .families
+            .get(&family)
+            .map_or(0, |fb| fb.inflight_tokens_debit)
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }

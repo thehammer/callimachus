@@ -268,9 +268,8 @@ struct ApiErrorDetail {
 
 // ---------- LlmProvider impl ----------
 
-#[async_trait::async_trait]
-impl LlmProvider for AnthropicApiProvider {
-    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+impl AnthropicApiProvider {
+    async fn complete_inner(&self, req: CompletionRequest) -> Result<CompletionResponse> {
         use crate::budget::EstimatorKey;
 
         let model = req
@@ -314,7 +313,7 @@ impl LlmProvider for AnthropicApiProvider {
             // The reservation is released (refunded) on error; settled on success.
             let reservation = self
                 .budget
-                .reserve(family, key.clone(), &req.prompt, requested_max_tokens)
+                .reserve(family, key.clone(), &req.prompt, max_tokens)
                 .await;
             let _permit = self.limiter.acquire().await;
 
@@ -444,6 +443,23 @@ impl LlmProvider for AnthropicApiProvider {
 
         Err(last_err)
     }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for AnthropicApiProvider {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        let result = self.complete_inner(req).await;
+        // Refusals and truncations are counted on their own (they were 200s).
+        if let Err(e) = &result
+            && !matches!(
+                e,
+                LlmError::Refused { .. } | LlmError::MaxTokensExhausted { .. }
+            )
+        {
+            self.usage.lock().unwrap().failed_calls += 1;
+        }
+        result
+    }
 
     fn name(&self) -> &str {
         &self.default_model
@@ -454,7 +470,10 @@ impl LlmProvider for AnthropicApiProvider {
     }
 
     fn usage(&self) -> ProviderUsage {
-        self.usage.lock().unwrap().clone()
+        ProviderUsage {
+            tracks_outcomes: true,
+            ..self.usage.lock().unwrap().clone()
+        }
     }
 
     fn reset_usage(&self) {
@@ -1448,5 +1467,59 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Tokens reserved while one `max_tokens=600` call is in flight.
+    async fn reserved_while_in_flight(model: &str) -> (u64, u64) {
+        use crate::budget::EstimatorKey;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(make_success_body("ok", model))
+                    .set_delay(Duration::from_millis(600)),
+            )
+            .mount(&server)
+            .await;
+        let p = provider_with_base_url(&server.uri()).with_model(model);
+        let mut r = req("hi");
+        r.max_tokens = Some(600);
+        let family = model_family_of(model);
+        let key = EstimatorKey::new(r.kind.clone(), r.pass.clone());
+        let observe = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            p.budget.inflight_tokens(family)
+        };
+        let (_, reserved) = tokio::join!(p.complete(r), observe);
+        let est = |max| p.budget.estimator().estimate(&key, "hi", max);
+        let expected =
+            est(600 + models::thinking_plan(model, ThinkingMode::default(), None).headroom);
+        (reserved, expected)
+    }
+
+    #[tokio::test]
+    async fn reservation_uses_the_sent_max_tokens() {
+        let (reserved, expected) = reserved_while_in_flight("claude-opus-5-5").await;
+        assert_eq!(reserved, expected);
+        // Haiku sends 600 as-is; Opus's headroom must reserve more.
+        let (haiku, haiku_expected) = reserved_while_in_flight("claude-haiku-5-5").await;
+        assert_eq!(haiku, haiku_expected);
+        assert!(reserved > haiku, "opus {reserved} vs haiku {haiku}");
+    }
+
+    #[tokio::test]
+    async fn failed_calls_are_counted_separately() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"type":"error","error":{"type":"invalid_request_error","message":"bad"}}),
+            ))
+            .mount(&server)
+            .await;
+        let p = provider_with_base_url(&server.uri());
+        p.complete(req("hi")).await.unwrap_err();
+        let u = p.usage();
+        assert!(u.tracks_outcomes);
+        assert_eq!((u.calls, u.failed_calls), (0, 1));
     }
 }

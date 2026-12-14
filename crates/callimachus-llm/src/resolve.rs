@@ -320,4 +320,50 @@ mod tests {
             serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(body["output_config"]["effort"], "high");
     }
+
+    async fn body_for_thinking(thinking: &str) -> serde_json::Value {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_test", "type": "message", "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "model": "claude-haiku-5-5",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+        let provider = anthropic_provider(
+            "k".into(),
+            Some("claude-haiku-5-5".into()),
+            None,
+            Some(thinking.into()),
+            Some(server.uri()),
+        )
+        .unwrap();
+        provider
+            .complete(crate::CompletionRequest {
+                prompt: "hi".into(),
+                max_tokens: Some(600),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn configured_thinking_on_changes_the_request() {
+        let body = body_for_thinking("on").await;
+        assert!(body.get("thinking").is_none(), "adaptive thinking kept");
+        assert_eq!(body["max_tokens"], 600 + crate::models::THINKING_HEADROOM);
+    }
+
+    #[tokio::test]
+    async fn configured_thinking_off_when_possible_is_the_default_plan() {
+        let body = body_for_thinking("off-when-possible").await;
+        assert_eq!(body["thinking"], serde_json::json!({ "type": "disabled" }));
+        assert_eq!(body["max_tokens"], 600);
+    }
 }

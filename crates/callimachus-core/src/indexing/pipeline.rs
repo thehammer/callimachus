@@ -338,8 +338,12 @@ pub struct IndexResult {
     pub estimates: Vec<PassEstimate>,
     /// Non-LLM passes an `--estimate` run skipped because it writes nothing.
     pub estimate_skipped: Vec<String>,
-    /// LLM calls made by this run.
+    /// Successful API responses in this run.
     pub llm_calls: u64,
+    /// Calls that failed outright (400, exhausted 429/5xx, transport errors).
+    pub failed_calls: u64,
+    /// Whether the provider counts outcomes; when false the summary says `n/a`.
+    pub tracks_outcomes: bool,
     /// Calls that ended `max_tokens` with no text. Mass truncation shows here.
     pub truncated_calls: u64,
     /// Calls the model refused.
@@ -350,11 +354,15 @@ pub struct IndexResult {
 
 impl IndexResult {
     /// One-line summary of LLM call outcomes, e.g.
-    /// `llm calls=120 truncated(max_tokens)=0 refused=0`.
+    /// `llm calls=120 ok, 0 failed, truncated=0, refused=0`, or
+    /// `llm calls=n/a` for providers that don't track outcomes.
     pub fn llm_outcome_line(&self) -> String {
+        if !self.tracks_outcomes {
+            return "llm calls=n/a (provider does not report outcomes)".to_string();
+        }
         format!(
-            "llm calls={} truncated(max_tokens)={} refused={}",
-            self.llm_calls, self.truncated_calls, self.refused_calls
+            "llm calls={} ok, {} failed, truncated={}, refused={}",
+            self.llm_calls, self.failed_calls, self.truncated_calls, self.refused_calls
         )
     }
 }
@@ -444,7 +452,7 @@ impl IndexPipeline {
         let mut opts = opts;
         let base_llm = resolve_run_models(&self.llm, &mut opts).await?;
         let usage_at_start = base_llm.usage();
-        if !opts.dry_run && !opts.estimate {
+        if !opts.dry_run && !opts.estimate && opts.passes.iter().any(is_llm_pass) {
             let models = if opts.tier_config.enabled {
                 vec![
                     opts.tier_config.haiku_model.clone(),
@@ -809,6 +817,10 @@ impl IndexPipeline {
         // Per-run LLM outcome counters (shared across tier providers).
         let usage_now = base_llm.usage();
         result.llm_calls = usage_now.calls.saturating_sub(usage_at_start.calls);
+        result.failed_calls = usage_now
+            .failed_calls
+            .saturating_sub(usage_at_start.failed_calls);
+        result.tracks_outcomes = usage_now.tracks_outcomes;
         result.truncated_calls = usage_now
             .truncated_calls
             .saturating_sub(usage_at_start.truncated_calls);
