@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use callimachus_core::indexing::{
     EntityFilter, IndexOptions, RunCaps,
+    estimate::selection_digest,
     pipeline::{IndexResult, PassEstimate},
 };
 use callimachus_llm::{
@@ -32,7 +33,7 @@ pub struct RunControl {
     /// `--stop-after`, e.g. `90m`, `4h`, `1h30m`.
     pub stop_after: Option<String>,
     pub estimate: bool,
-    /// `--grounding none|facts|full`; absent = the corpus default.
+    /// `--grounding none|facts|full|observed`; absent = the corpus default.
     pub grounding: Option<String>,
 }
 
@@ -47,6 +48,7 @@ impl RunControl {
             stop_after: self.stop_after.as_deref().map(parse_duration).transpose()?,
         };
         opts.estimate = self.estimate;
+        opts.selection = Some(selection_digest(&self.entities, self.grounding.as_deref()));
         opts.grounding = self
             .grounding
             .as_deref()
@@ -89,8 +91,11 @@ pub struct EstimateProfile {
     overhead: u64,
     calls_per_minute: Option<u32>,
     concurrency: usize,
-    /// Set for the API provider only: the model to price.
+    /// The model to price. Set for the API provider (a real cost) and for
+    /// subscription providers (the API-equivalent, nothing is billed).
     usd_model: Option<String>,
+    /// True when the figure is API-equivalent rather than billed.
+    subscription: bool,
 }
 
 impl EstimateProfile {
@@ -102,24 +107,29 @@ impl EstimateProfile {
         let concurrency = concurrency.unwrap_or(DEFAULT_API_CONCURRENCY);
         match cfg {
             ProviderConfig::ClaudeCode {
-                calls_per_minute, ..
+                calls_per_minute,
+                model,
+                ..
             } => Self {
                 overhead: CLAUDE_CODE_CALL_OVERHEAD_TOKENS,
                 calls_per_minute: Some(calls_per_minute.unwrap_or(DEFAULT_CALLS_PER_MINUTE)),
                 concurrency,
-                usd_model: None,
+                usd_model: Some(pricing_model(model.as_deref(), config)),
+                subscription: true,
             },
             ProviderConfig::AnthropicApi { model, .. } => Self {
                 overhead: API_CALL_OVERHEAD_TOKENS,
                 calls_per_minute: None,
                 concurrency,
                 usd_model: Some(pricing_model(model.as_deref(), config)),
+                subscription: false,
             },
             ProviderConfig::DryRun => Self {
                 overhead: API_CALL_OVERHEAD_TOKENS,
                 calls_per_minute: None,
                 concurrency,
                 usd_model: None,
+                subscription: false,
             },
         }
     }
@@ -181,8 +191,13 @@ pub fn print_estimate(result: &IndexResult, profile: &EstimateProfile, summaries
         "EST_TIME",
     ];
     if with_usd {
-        headers.push("EST_USD");
+        headers.push(if profile.subscription {
+            "EST_USD (API-equivalent)"
+        } else {
+            "EST_USD"
+        });
     }
+    headers.push("BASIS");
     let mut table = Table::new(headers);
     let mut total = PassEstimate::default();
     for e in est {
@@ -226,7 +241,17 @@ fn estimate_row(e: &PassEstimate, profile: &EstimateProfile) -> Vec<String> {
             estimate_cost_usd(model, e.input_tokens, e.output_tokens)
         ));
     }
+    row.push(basis(e));
     row
+}
+
+/// `calibrated from N calls` or `uncalibrated`; blank on the total row.
+fn basis(e: &PassEstimate) -> String {
+    match (e.pass.as_str(), e.calibrated_from) {
+        ("total", _) => String::new(),
+        (_, Some(n)) => format!("calibrated from {n} calls"),
+        (_, None) => "uncalibrated".to_string(),
+    }
 }
 
 fn format_secs(secs: u64) -> String {
@@ -268,6 +293,7 @@ mod tests {
             calls_per_minute: Some(10),
             concurrency: 64,
             usd_model: None,
+            subscription: true,
         };
         assert_eq!(cc.wall_secs(30), 180);
         let api = EstimateProfile {
@@ -275,6 +301,7 @@ mod tests {
             calls_per_minute: None,
             concurrency: 10,
             usd_model: Some("sonnet".into()),
+            subscription: false,
         };
         assert_eq!(api.wall_secs(25), 15);
     }
@@ -299,3 +326,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "estimate_table_tests.rs"]
+mod estimate_table_tests;

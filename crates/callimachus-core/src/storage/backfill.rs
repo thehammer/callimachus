@@ -723,6 +723,15 @@ impl StorageBackend for BackfillStorageWrapper {
         self.inner.run_finish(run_id, status, stats)
     }
 
+    fn estimate_put(&self, estimate: &crate::storage::run_log::EstimateRecord) -> Result<()> {
+        self.inner.estimate_put(estimate)
+    }
+    fn estimate_list(
+        &self,
+        corpus_id: &str,
+    ) -> Result<Vec<crate::storage::run_log::EstimateRecord>> {
+        self.inner.estimate_list(corpus_id)
+    }
     fn run_latest(&self, corpus_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         self.inner.run_latest(corpus_id, limit)
     }

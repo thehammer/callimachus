@@ -14,6 +14,8 @@ pub mod kb;
 mod kb_tests;
 pub mod link;
 pub mod mcp;
+#[cfg(test)]
+mod observed_tests;
 pub mod pinakes;
 pub mod reindex;
 pub mod run_control;

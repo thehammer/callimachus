@@ -14,7 +14,7 @@ use crate::storage::embedding_store::StoredEmbedding;
 use crate::storage::fts::FtsResult;
 use crate::storage::kb_store::KbSnapshotRow;
 use crate::storage::pruning::PruneStats;
-use crate::storage::run_log::{PassStats, RunRecord};
+use crate::storage::run_log::{EstimateRecord, PassStats, RunRecord};
 use crate::types::pass::RunStatus;
 use crate::types::provenance::{
     ArchiveSet, ArchiveStats, CachedArtifact, Layer2CacheKey, Provenance, RefineOutcome, Tombstone,
@@ -210,6 +210,10 @@ pub trait StorageBackend: Send + Sync {
     fn run_start(&self, corpus_id: &str, pass: &str, provider: Option<&str>) -> Result<String>;
     fn run_finish(&self, run_id: &str, status: RunStatus, stats: &PassStats) -> Result<()>;
     fn run_latest(&self, corpus_id: &str, limit: usize) -> Result<Vec<RunRecord>>;
+    /// Store the estimate of a pass and selection, replacing the previous one.
+    fn estimate_put(&self, estimate: &EstimateRecord) -> Result<()>;
+    /// The corpus's stored estimates, newest first.
+    fn estimate_list(&self, corpus_id: &str) -> Result<Vec<EstimateRecord>>;
     /// Mark any stale `status='running'` rows for this corpus as `status='failed'`.
     /// Returns the count of rows updated.
     fn run_abandon_stale(&self, corpus_id: &str) -> Result<u64>;

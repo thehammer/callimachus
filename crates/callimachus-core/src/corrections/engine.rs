@@ -19,6 +19,12 @@ pub struct CorrectionsEngine {
     corrections: Vec<Correction>,
     /// Corpus id -> `address_mask`, for corpora that set one (array layouts).
     masks: std::collections::HashMap<String, u64>,
+    /// Anchor entity id -> indexes into `corrections` of the latest,
+    /// non-retracted fact records anchored there, in `latest_facts` order.
+    /// Built on first use; the engine never changes after construction.
+    by_anchor: std::sync::OnceLock<std::collections::HashMap<String, Vec<usize>>>,
+    /// Indexes into `corrections` of the latest non-retracted `layout` facts.
+    layouts: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl CorrectionsEngine {
@@ -27,6 +33,8 @@ impl CorrectionsEngine {
         Self {
             corrections,
             masks: Default::default(),
+            by_anchor: Default::default(),
+            layouts: Default::default(),
         }
     }
 
@@ -45,7 +53,12 @@ impl CorrectionsEngine {
             .and_then(|c| mask_from_config(&c.config).map(|m| (c.id, m)))
             .into_iter()
             .collect();
-        Ok(Self { corrections, masks })
+        Ok(Self {
+            corrections,
+            masks,
+            by_anchor: Default::default(),
+            layouts: Default::default(),
+        })
     }
 
     /// Load corrections for ALL corpora from the database, sorted by applied_at ASC.
@@ -63,7 +76,12 @@ impl CorrectionsEngine {
             .into_iter()
             .filter_map(|c| mask_from_config(&c.config).map(|m| (c.id, m)))
             .collect();
-        Ok(Self { corrections, masks })
+        Ok(Self {
+            corrections,
+            masks,
+            by_anchor: Default::default(),
+            layouts: Default::default(),
+        })
     }
 
     /// Load collection-scoped corrections for a collection. Returns the raw
@@ -270,9 +288,8 @@ impl CorrectionsEngine {
     /// A `layout` fact is returned as a synthetic `field` fact for the one field
     /// the entity stands for (`layout.obj.x`).
     pub fn facts_for_entity(&self, entity_id: &str) -> Vec<(FactRecord, Vec<String>)> {
-        self.latest_facts()
+        self.facts_anchored_to(entity_id)
             .into_iter()
-            .filter(|e| !e.retracted && e.anchors.iter().any(|a| a == entity_id))
             .filter_map(|e| {
                 let anchors = e.anchors.to_vec();
                 let Some(layout) = Layout::of_fact(e.fact) else {
@@ -316,13 +333,19 @@ impl CorrectionsEngine {
         &self,
         corpus_id: Option<&str>,
     ) -> Vec<(&FactRecord, &[String], Option<&str>)> {
-        self.latest_facts()
-            .into_iter()
-            .filter(|e| {
-                !e.retracted
-                    && e.fact.kind == LAYOUT_KIND
-                    && corpus_id.is_none_or(|c| e.corpus_id == Some(c))
-            })
+        let layouts = self.layouts.get_or_init(|| {
+            self.latest_fact_indexes()
+                .into_iter()
+                .filter(|&n| {
+                    self.fact_entry(n)
+                        .is_some_and(|e| !e.retracted && e.fact.kind == LAYOUT_KIND)
+                })
+                .collect()
+        });
+        layouts
+            .iter()
+            .filter_map(|&n| self.fact_entry(n))
+            .filter(|e| corpus_id.is_none_or(|c| e.corpus_id == Some(c)))
             .map(|e| (e.fact, e.anchors, e.corpus_id))
             .collect()
     }
@@ -360,33 +383,72 @@ impl CorrectionsEngine {
 
     /// Latest record (retracted or not) per `(corpus, fact id)`, by `applied_at`.
     fn latest_facts(&self) -> Vec<FactEntry<'_>> {
+        self.latest_fact_indexes()
+            .into_iter()
+            .map(|i| self.fact_entry(i).expect("a fact correction"))
+            .collect()
+    }
+
+    /// Indexes into `corrections` of the latest fact record per `(corpus, fact id)`.
+    fn latest_fact_indexes(&self) -> Vec<usize> {
         use std::collections::HashMap;
         let mut idx: HashMap<(Option<&str>, &str), usize> = HashMap::new();
-        let mut out: Vec<FactEntry<'_>> = Vec::new();
+        let mut out: Vec<usize> = Vec::new();
         // Corrections are sorted applied_at ASC: later entries replace earlier.
-        for corr in &self.corrections {
-            if let CorrectionKind::Fact {
-                fact,
-                retracted,
-                anchors,
-            } = &corr.kind
-            {
-                let entry = FactEntry {
-                    corpus_id: corr.corpus_id.as_deref(),
-                    fact,
-                    retracted: *retracted,
-                    anchors,
-                };
+        for (n, corr) in self.corrections.iter().enumerate() {
+            if let CorrectionKind::Fact { fact, .. } = &corr.kind {
                 match idx.get(&(corr.corpus_id.as_deref(), fact.id.as_str())) {
-                    Some(&i) => out[i] = entry,
+                    Some(&i) => out[i] = n,
                     None => {
                         idx.insert((corr.corpus_id.as_deref(), fact.id.as_str()), out.len());
-                        out.push(entry);
+                        out.push(n);
                     }
                 }
             }
         }
         out
+    }
+
+    fn fact_entry(&self, n: usize) -> Option<FactEntry<'_>> {
+        let corr = &self.corrections[n];
+        match &corr.kind {
+            CorrectionKind::Fact {
+                fact,
+                retracted,
+                anchors,
+            } => Some(FactEntry {
+                corpus_id: corr.corpus_id.as_deref(),
+                fact,
+                retracted: *retracted,
+                anchors,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The latest non-retracted facts anchored to `entity_id`, without a scan
+    /// of every fact.
+    fn facts_anchored_to(&self, entity_id: &str) -> Vec<FactEntry<'_>> {
+        let index = self.by_anchor.get_or_init(|| {
+            let mut m: std::collections::HashMap<String, Vec<usize>> = Default::default();
+            for n in self.latest_fact_indexes() {
+                if let Some(e) = self.fact_entry(n).filter(|e| !e.retracted) {
+                    for a in e.anchors {
+                        let list = m.entry(a.clone()).or_default();
+                        if list.last() != Some(&n) {
+                            list.push(n);
+                        }
+                    }
+                }
+            }
+            m
+        });
+        index
+            .get(entity_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|&n| self.fact_entry(n))
+            .collect()
     }
 
     /// Return the most-recently-applied `EditSummary` text for the given

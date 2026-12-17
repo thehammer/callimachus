@@ -18,6 +18,7 @@ mod provider;
 mod rate_limit;
 mod resolve;
 mod stable_sampling;
+pub mod tally;
 mod voyage;
 
 pub use anthropic::AnthropicApiProvider;
@@ -36,4 +37,5 @@ pub use resolve::{
     build_embedding_provider,
 };
 pub use stable_sampling::{StableSamplingProvider, seed_from_prompt};
+pub use tally::TallyProvider;
 pub use voyage::VoyageEmbeddingProvider;

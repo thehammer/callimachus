@@ -35,7 +35,7 @@ use crate::{
         model_tier::TierConfig,
         run_caps::{CapState, CappedProvider, RunCaps},
     },
-    storage::{StorageBackend, VirtualHead, run_log},
+    storage::{StorageBackend, VirtualHead, run_log, run_log::EstimateRecord},
     types::{Corpus, Entity, Pass, RunStatus},
 };
 
@@ -105,9 +105,12 @@ impl ReadView {
 }
 
 use super::{
-    aliases_pass, cascade, chunk_pass, contract_pass, embed_pass, history_pass, purpose_pass,
-    semantic_pass, structure_pass, summarize_pass, theme_pass,
+    aliases_pass, cascade, chunk_pass, contract_pass, embed_pass, estimate, history_pass,
+    purpose_pass, semantic_pass, structure_pass, summarize_pass, theme_pass,
 };
+
+/// Run-log rows read when calibrating an estimate.
+const CALIBRATION_RUN_WINDOW: usize = 2_000;
 
 /// Which passes the pipeline should execute (default: all except Embed).
 ///
@@ -170,6 +173,11 @@ pub struct IndexOptions {
     /// prompts. `None` applies the default rule: `Full` when the corpus has
     /// any fact or reference link, otherwise no grounding.
     pub grounding: Option<super::grounding::GroundingMode>,
+    /// Digest of the entity selection and grounding flags (see
+    /// [`super::estimate::selection_digest`]). Recorded on the run log of the
+    /// LLM passes, and the key a stored estimate is filed under, so an
+    /// estimate and the run it predicted can be shown together.
+    pub selection: Option<String>,
 }
 
 impl Default for IndexOptions {
@@ -203,6 +211,7 @@ impl Default for IndexOptions {
             caps: RunCaps::default(),
             estimate: false,
             grounding: None,
+            selection: None,
         }
     }
 }
@@ -371,12 +380,20 @@ impl IndexResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PassEstimate {
     pub pass: String,
+    /// The model the estimate is for (the run log's `provider`).
+    pub model: String,
     /// Entities (or chunks) the pass would generate an artifact for.
     pub entities: u64,
     /// Prompts that would actually be sent (cache hits and reuse excluded).
     pub calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Input tokens from prompt size alone, before per-call overhead and
+    /// calibration.
+    pub raw_input_tokens: u64,
+    /// Recorded calls the token figures were calibrated from; `None`:
+    /// uncalibrated (defaults).
+    pub calibrated_from: Option<u64>,
 }
 
 fn is_llm_pass(pass: &Pass) -> bool {
@@ -450,7 +467,12 @@ impl IndexPipeline {
         // Resolve `"latest"` tier models once (and check pinned ones for
         // staleness) before building providers.
         let mut opts = opts;
-        let base_llm = resolve_run_models(&self.llm, &mut opts).await?;
+        let mut base_llm = resolve_run_models(&self.llm, &mut opts).await?;
+        if !opts.estimate {
+            // Tally what an estimate would have predicted next to what the run
+            // really uses, so the run log can calibrate the next estimate.
+            base_llm = callimachus_llm::TallyProvider::wrap(base_llm);
+        }
         let usage_at_start = base_llm.usage();
         if !opts.dry_run && !opts.estimate && opts.passes.iter().any(is_llm_pass) {
             let models = if opts.tier_config.enabled {
@@ -775,6 +797,31 @@ impl IndexPipeline {
                 }
             };
 
+            let mut stats = stats;
+            if run_id.is_some() && is_llm_pass(pass) {
+                let used = base_llm.usage();
+                stats.tokens_in = Some(used.input_tokens.saturating_sub(usage_before.input_tokens));
+                stats.tokens_out = Some(
+                    used.output_tokens
+                        .saturating_sub(usage_before.output_tokens),
+                );
+                stats.estimated_input_tokens = Some(
+                    used.estimated_input_tokens
+                        .saturating_sub(usage_before.estimated_input_tokens),
+                );
+                if stats.requests_made.is_none() {
+                    stats.requests_made = Some(used.calls.saturating_sub(usage_before.calls));
+                }
+                let billed = used.cost_usd - usage_before.cost_usd;
+                if billed > 0.0 {
+                    stats.cost_usd = Some(billed);
+                }
+                let equivalent = used.equivalent_cost_usd - usage_before.equivalent_cost_usd;
+                if equivalent > 0.0 {
+                    stats.equivalent_cost_usd = Some(equivalent);
+                }
+                stats.selection = opts_local.selection.clone();
+            }
             let run_status = if stats.stopped_reason.is_some() {
                 RunStatus::Stopped
             } else {
@@ -785,15 +832,39 @@ impl IndexPipeline {
             }
             if opts_local.estimate && is_llm_pass(pass) {
                 let used = base_llm.usage();
-                result.estimates.push(PassEstimate {
+                let mut estimate = PassEstimate {
                     pass: pass.to_string(),
+                    model: base_llm.name().to_string(),
                     entities: stats.processed + stats.failed,
                     calls: used.calls.saturating_sub(usage_before.calls),
                     input_tokens: used.input_tokens.saturating_sub(usage_before.input_tokens),
                     output_tokens: used
                         .output_tokens
                         .saturating_sub(usage_before.output_tokens),
-                });
+                    raw_input_tokens: used
+                        .estimated_input_tokens
+                        .saturating_sub(usage_before.estimated_input_tokens),
+                    calibrated_from: None,
+                };
+                let history = self.db.run_latest(&corpus.id, CALIBRATION_RUN_WINDOW)?;
+                if let Some(cal) = estimate::calibration(&history, &estimate.pass, &estimate.model)
+                {
+                    estimate::apply(&mut estimate, &cal);
+                }
+                if let Some(selection) = &opts_local.selection {
+                    self.db.estimate_put(&EstimateRecord {
+                        corpus_id: corpus.id.clone(),
+                        pass: estimate.pass.clone(),
+                        selection: selection.clone(),
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                        model: estimate.model.clone(),
+                        calls: estimate.calls,
+                        input_tokens: estimate.input_tokens,
+                        output_tokens: estimate.output_tokens,
+                        calibrated_from: estimate.calibrated_from,
+                    })?;
+                }
+                result.estimates.push(estimate);
             }
 
             tracing::info!(

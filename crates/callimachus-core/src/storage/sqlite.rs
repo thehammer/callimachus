@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::storage::edge_store::EdgeDirection;
 use crate::storage::embedding_store::StoredEmbedding;
 use crate::storage::fts::FtsResult;
-use crate::storage::run_log::{PassStats, RunRecord};
+use crate::storage::run_log::{EstimateRecord, PassStats, RunRecord};
 use rusqlite::OptionalExtension;
 
 use crate::storage::{
@@ -434,6 +434,14 @@ impl StorageBackend for SqliteBackend {
 
     fn run_latest(&self, corpus_id: &str, limit: usize) -> Result<Vec<RunRecord>> {
         run_log::latest_runs_n(&db!(self), corpus_id, limit)
+    }
+
+    fn estimate_put(&self, estimate: &EstimateRecord) -> Result<()> {
+        run_log::put_estimate(&db!(self), estimate)
+    }
+
+    fn estimate_list(&self, corpus_id: &str) -> Result<Vec<EstimateRecord>> {
+        run_log::list_estimates(&db!(self), corpus_id)
     }
 
     fn run_abandon_stale(&self, corpus_id: &str) -> Result<u64> {

@@ -125,6 +125,11 @@ pub struct Routine {
     pub first: Option<FirstSeen>,
     /// Edges into the entry from outside the routine, earliest first (≤ 8).
     pub entered_from: Vec<EnteredFrom>,
+    /// Addresses of every distinct other routine holding the `from` of an
+    /// entering edge, ascending, uncapped. Independent of frames and run
+    /// order, so a new run changes it only by adding a calling routine.
+    #[serde(default)]
+    pub entered_by: Vec<u64>,
     pub runs: u32,
     pub poked_runs: u32,
     /// The claim giving the routine's role: an anchored `routine` fact, else
@@ -200,6 +205,10 @@ pub struct DispatchObservation {
     pub observed: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highest: Option<u32>,
+    /// Decoded entry targets in index order (`None` = undecodable entry), so a
+    /// routine can tell at which indices of the table it is the target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<Option<u64>>,
     /// Indices a reader may have dispatched to, but whose target repeats in
     /// the table or is also entered directly: never counted as observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

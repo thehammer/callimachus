@@ -568,6 +568,81 @@ pub fn run_collection_links(
 // Tests
 // ---------------------------------------------------------------------------
 
+/// An estimate counts as made for a run when it was stored for the same pass
+/// and selection no more than this long before the run started.
+const ESTIMATE_WINDOW_HOURS: i64 = 24;
+
+/// The text `calli inspect runs` prints: each run with its actual calls,
+/// tokens and cost, and next to them the estimate made for the same pass and
+/// selection in the 24 hours before it (`-` when there was none).
+pub fn runs_text(corpus_id: &str, limit: usize, db: &dyn StorageBackend) -> Result<String> {
+    use callimachus_llm::pricing::estimate_cost_usd;
+    let runs = db.run_latest(corpus_id, limit)?;
+    let estimates = db.estimate_list(corpus_id)?;
+    let when = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let mut table = crate::output::Table::new(vec![
+        "PASS",
+        "STATUS",
+        "STARTED",
+        "CHUNKS",
+        "ENTITIES",
+        "CALLS",
+        "IN_TOK",
+        "OUT_TOK",
+        "COST",
+        "EST_CALLS",
+        "EST_IN_TOK",
+        "EST_OUT_TOK",
+        "EST_COST",
+    ]);
+    for run in runs.iter().take(limit) {
+        let s = &run.stats;
+        let estimate = s.selection.as_deref().and_then(|selection| {
+            let started = when(&run.started_at)?;
+            estimates.iter().find(|e| {
+                e.pass == run.pass
+                    && e.selection == selection
+                    && when(&e.created_at).is_some_and(|made| {
+                        let age = started.signed_duration_since(made);
+                        age >= chrono::Duration::zero()
+                            && age <= chrono::Duration::hours(ESTIMATE_WINDOW_HOURS)
+                    })
+            })
+        });
+        let model = run.provider.as_deref().unwrap_or("");
+        let cost = match (s.cost_usd, s.equivalent_cost_usd, s.tokens_in, s.tokens_out) {
+            (Some(c), _, _, _) => format!("${c:.2}"),
+            (None, Some(c), _, _) => format!("${c:.2} (API-equivalent)"),
+            (None, None, Some(i), Some(o)) => {
+                format!("${:.2} (API-equivalent)", estimate_cost_usd(model, i, o))
+            }
+            _ => "-".to_string(),
+        };
+        let tokens = |t: Option<u64>| t.map_or("-".to_string(), |n| n.to_string());
+        table.add_row(vec![
+            run.pass.clone(),
+            run.status.clone(),
+            run.started_at.clone(),
+            format!("{}/{}", s.processed, s.processed + s.skipped + s.failed),
+            "-".to_string(),
+            tokens(s.requests_made),
+            tokens(s.tokens_in),
+            tokens(s.tokens_out),
+            cost,
+            estimate.map_or("-".to_string(), |e| e.calls.to_string()),
+            estimate.map_or("-".to_string(), |e| e.input_tokens.to_string()),
+            estimate.map_or("-".to_string(), |e| e.output_tokens.to_string()),
+            estimate.map_or("-".to_string(), |e| {
+                format!(
+                    "${:.2}",
+                    estimate_cost_usd(&e.model, e.input_tokens, e.output_tokens)
+                )
+            }),
+        ]);
+    }
+    Ok(table.render())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

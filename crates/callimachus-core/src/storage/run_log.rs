@@ -21,6 +21,17 @@ pub struct PassStats {
     pub tokens_in: Option<u64>,
     pub tokens_out: Option<u64>,
     pub cost_usd: Option<f64>,
+    /// API-equivalent cost reported by a subscription provider (not billed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equivalent_cost_usd: Option<f64>,
+    /// Input tokens the estimator would have predicted for the calls this pass
+    /// made (prompt size alone). With `tokens_in` it calibrates later estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_input_tokens: Option<u64>,
+    /// Digest of the entity selection and grounding flags the run was started
+    /// with; matches the key of the stored estimate for the same selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     pub errors: Vec<ChunkError>,
     /// Total LLM requests made during this pass.  `None` for non-LLM passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +64,65 @@ pub struct RunRecord {
     pub status: String,
     pub stats: PassStats,
     pub provider: Option<String>,
+}
+
+/// The last `--estimate` for a pass and selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EstimateRecord {
+    pub corpus_id: String,
+    pub pass: String,
+    pub selection: String,
+    pub created_at: String,
+    pub model: String,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Recorded calls the estimate was calibrated from; `None`: uncalibrated.
+    pub calibrated_from: Option<u64>,
+}
+
+/// Store an estimate, replacing the previous one for the same pass and selection.
+pub fn put_estimate(db: &Database, e: &EstimateRecord) -> Result<()> {
+    db.conn().execute(
+        "INSERT OR REPLACE INTO estimate_log
+         (corpus_id, pass, selection, created_at, model, calls, input_tokens, output_tokens, calibrated_from)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            e.corpus_id,
+            e.pass,
+            e.selection,
+            e.created_at,
+            e.model,
+            e.calls as i64,
+            e.input_tokens as i64,
+            e.output_tokens as i64,
+            e.calibrated_from.map(|n| n as i64),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Every stored estimate of the corpus, newest first.
+pub fn list_estimates(db: &Database, corpus_id: &str) -> Result<Vec<EstimateRecord>> {
+    let mut stmt = db.conn().prepare(
+        "SELECT corpus_id, pass, selection, created_at, model, calls, input_tokens, output_tokens, calibrated_from
+         FROM estimate_log WHERE corpus_id = ?1 ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![corpus_id], |r| {
+        Ok(EstimateRecord {
+            corpus_id: r.get(0)?,
+            pass: r.get(1)?,
+            selection: r.get(2)?,
+            created_at: r.get(3)?,
+            model: r.get(4)?,
+            calls: r.get::<_, i64>(5)? as u64,
+            input_tokens: r.get::<_, i64>(6)? as u64,
+            output_tokens: r.get::<_, i64>(7)? as u64,
+            calibrated_from: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(CalError::from)
 }
 
 pub fn start_run(

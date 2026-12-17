@@ -272,6 +272,15 @@ impl StorageBackend for PostgresBackend {
     fn run_finish(&self, _run_id: &str, _status: RunStatus, _stats: &PassStats) -> Result<()> {
         Err(unimplemented())
     }
+    fn estimate_put(&self, _estimate: &crate::storage::run_log::EstimateRecord) -> Result<()> {
+        Err(unimplemented())
+    }
+    fn estimate_list(
+        &self,
+        _corpus_id: &str,
+    ) -> Result<Vec<crate::storage::run_log::EstimateRecord>> {
+        Err(unimplemented())
+    }
     fn run_latest(&self, _corpus_id: &str, _limit: usize) -> Result<Vec<RunRecord>> {
         Err(unimplemented())
     }

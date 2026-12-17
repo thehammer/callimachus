@@ -11,6 +11,8 @@
 //! | `callers-of:<name>` | entities with a `calls` edge to the named entity |
 //! | `callees-of:<name>` | entities the named entity has a `calls` edge to |
 //! | `touches:<name>` | entities with a `reads`/`writes`/`uses_table` edge to it |
+//! | `kb-topic:<topic>` | routines of that knowledge-base topic, by fact or by edge |
+//! | `kb-player-facing` | routines in the knowledge base's player-facing topics |
 //! | `@<path>` | a file with one clause (or bare name) per line; `#` comments |
 //!
 //! A bare word (no `key:` prefix) is shorthand for `id:<word>`.
@@ -42,6 +44,10 @@ pub enum Clause {
     CallersOf(GraphTarget),
     CalleesOf(GraphTarget),
     Touches(GraphTarget),
+    /// Routines of a knowledge-base topic (`name` is the topic).
+    KbTopic(GraphTarget),
+    /// Routines flagged player-facing in the knowledge base.
+    KbPlayerFacing(GraphTarget),
 }
 
 /// A graph clause: the named target plus, once resolved, the matching ids.
@@ -147,6 +153,13 @@ impl EntityFilter {
                     EdgeDirection::Inbound,
                     TOUCH_EDGE_KINDS,
                 )?),
+                Clause::KbTopic(t) if t.ids.is_none() => {
+                    let topic = t.name.clone();
+                    Clause::KbTopic(kb_target(t, corpus_id, graph, |r| r.has_topic(&topic))?)
+                }
+                Clause::KbPlayerFacing(t) if t.ids.is_none() => {
+                    Clause::KbPlayerFacing(kb_target(t, corpus_id, graph, |r| r.player_facing)?)
+                }
                 other => other,
             });
         }
@@ -180,6 +193,9 @@ impl EntityFilter {
 }
 
 fn parse_clause(s: &str) -> Result<Clause, String> {
+    if s.trim() == "kb-player-facing" {
+        return Ok(Clause::KbPlayerFacing(GraphTarget::new("kb-player-facing")));
+    }
     let Some((key, value)) = s.split_once(':') else {
         return Ok(Clause::Id(s.to_string()));
     };
@@ -194,9 +210,10 @@ fn parse_clause(s: &str) -> Result<Clause, String> {
         "callers-of" => Ok(Clause::CallersOf(GraphTarget::new(value))),
         "callees-of" => Ok(Clause::CalleesOf(GraphTarget::new(value))),
         "touches" => Ok(Clause::Touches(GraphTarget::new(value))),
+        "kb-topic" => Ok(Clause::KbTopic(GraphTarget::new(value))),
         other => Err(format!(
             "unknown entity clause '{other}:' (expected name:, kind:, id:, callers-of:, \
-             callees-of:, touches: or @file); write ids as id:<id>"
+             callees-of:, touches:, kb-topic:, kb-player-facing or @file); write ids as id:<id>"
         )),
     }
 }
@@ -206,10 +223,38 @@ fn clause_matches(c: &Clause, e: &Entity) -> bool {
         Clause::Name(glob) => glob_match(glob, &e.canonical_name.to_lowercase()),
         Clause::Kind(k) => e.kind.eq_ignore_ascii_case(k),
         Clause::Id(v) => e.id == *v || e.canonical_name.eq_ignore_ascii_case(v),
-        Clause::CallersOf(t) | Clause::CalleesOf(t) | Clause::Touches(t) => {
-            t.ids.as_ref().is_some_and(|ids| ids.contains(&e.id))
-        }
+        Clause::CallersOf(t)
+        | Clause::CalleesOf(t)
+        | Clause::Touches(t)
+        | Clause::KbTopic(t)
+        | Clause::KbPlayerFacing(t) => t.ids.as_ref().is_some_and(|ids| ids.contains(&e.id)),
     }
+}
+
+/// Resolve a knowledge-base clause: the entity ids of the latest snapshot's
+/// routines that satisfy `keep`. A corpus without a snapshot is an error, not
+/// an empty selection.
+fn kb_target(
+    mut target: GraphTarget,
+    corpus_id: &str,
+    graph: &dyn StorageBackend,
+    keep: impl Fn(&crate::kb::snapshot::Routine) -> bool,
+) -> anyhow::Result<GraphTarget> {
+    let Some(row) = graph.kb_snapshot_latest(corpus_id, 1)?.into_iter().next() else {
+        anyhow::bail!(
+            "entity clause needs a knowledge-base snapshot for corpus '{corpus_id}': run `calli kb build` first"
+        );
+    };
+    let snapshot: crate::kb::snapshot::Snapshot = serde_json::from_str(&row.body)?;
+    target.ids = Some(
+        snapshot
+            .routines
+            .iter()
+            .filter(|r| keep(r))
+            .map(|r| r.entity_id.clone())
+            .collect(),
+    );
+    Ok(target)
 }
 
 fn resolve_target(

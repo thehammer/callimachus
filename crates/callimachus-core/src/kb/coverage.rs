@@ -1192,6 +1192,7 @@ fn trace_edges(
             count: t.targets.as_ref().map_or(0, |v| v.len() as u64),
             highest: seen.iter().next_back().copied(),
             observed: seen.into_iter().collect(),
+            targets: t.targets.clone().unwrap_or_default(),
             ambiguous: ambiguous.into_iter().collect(),
             per_run: runs
                 .into_iter()
@@ -1236,6 +1237,56 @@ fn topic_maps<'a>(input: &'a JoinInput) -> (TopicMap<'a>, TopicMap<'a>) {
     (topics_of_entity, edge_topics)
 }
 
+/// Maps a pc to the address of the routine holding it: by range first, then
+/// by block extent.
+struct RoutineLookup {
+    ranges: Vec<(u64, u64, u64)>,
+    blocks: Vec<(u64, u64, u64)>,
+}
+
+impl RoutineLookup {
+    fn new(functions: &[CodeFunction], blocks: &[Block]) -> Self {
+        let mut ranges: Vec<_> = functions
+            .iter()
+            .flat_map(|f| f.ranges.iter().map(|&(a, b)| (a, b, f.address)))
+            .collect();
+        let mut extents: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.start, b.end, b.function))
+            .collect();
+        ranges.sort();
+        extents.sort();
+        Self {
+            ranges,
+            blocks: extents,
+        }
+    }
+
+    fn find(spans: &[(u64, u64, u64)], pc: u64) -> Option<u64> {
+        let end = spans.partition_point(|s| s.0 <= pc);
+        spans[..end]
+            .iter()
+            .rev()
+            .take(8)
+            .find(|s| pc <= s.1)
+            .map(|s| s.2)
+    }
+
+    fn routine_at(&self, pc: u64) -> Option<u64> {
+        Self::find(&self.ranges, pc).or_else(|| Self::find(&self.blocks, pc))
+    }
+}
+
+/// Every distinct routine, other than `entry`, holding an entering edge's source.
+fn callers_of(entries: &EntryMap, entry: u64, lookup: &RoutineLookup) -> Vec<u64> {
+    let set: BTreeSet<u64> = entries
+        .keys()
+        .filter_map(|&from| lookup.routine_at(from))
+        .filter(|&a| a != entry)
+        .collect();
+    set.into_iter().collect()
+}
+
 // ── Routines ────────────────────────────────────────────────────────────────
 
 fn build_routines(
@@ -1262,6 +1313,7 @@ fn build_routines(
                 .insert(obs.run.as_str());
         }
     }
+    let lookup = RoutineLookup::new(&input.code.functions, blocks);
     let mut routines: Vec<Routine> = Vec::new();
     let mut sorted_funcs: Vec<&CodeFunction> = input.code.functions.iter().collect();
     sorted_funcs.sort_by_key(|f| f.address);
@@ -1309,6 +1361,7 @@ fn build_routines(
             .iter()
             .any(|t| config.player_facing_topics.contains(&t.topic));
         let run_set = routine_runs.remove(&f.address).unwrap_or_default();
+        let entries = routine_entries.remove(&f.address).unwrap_or_default();
         routines.push(Routine {
             entity_id,
             name: f.name.clone(),
@@ -1321,7 +1374,8 @@ fn build_routines(
             player_facing,
             states,
             first,
-            entered_from: entered_list(routine_entries.remove(&f.address).unwrap_or_default()),
+            entered_by: callers_of(&entries, f.address, &lookup),
+            entered_from: entered_list(entries),
             runs: run_set.len() as u32,
             poked_runs: run_set.iter().filter(|r| poked.contains(*r)).count() as u32,
             role: None,

@@ -85,15 +85,15 @@ pub enum KbRunsCommand {
     Remove { corpus_id: String, run_id: String },
 }
 
-pub fn run(cmd: KbCommand, db: Arc<dyn StorageBackend>) -> Result<()> {
-    let db = db.as_ref();
+pub fn run(cmd: KbCommand, db_arc: Arc<dyn StorageBackend>) -> Result<()> {
+    let db = db_arc.as_ref();
     let text = match cmd {
         KbCommand::Runs(KbRunsCommand::Add { corpus_id, dirs }) => runs_add(db, &corpus_id, &dirs)?,
         KbCommand::Runs(KbRunsCommand::List { corpus_id }) => runs_list(db, &corpus_id)?,
         KbCommand::Runs(KbRunsCommand::Remove { corpus_id, run_id }) => {
             runs_remove(db, &corpus_id, &run_id)?
         }
-        KbCommand::Build { corpus_id, config } => build_cmd(db, &corpus_id, &config)?,
+        KbCommand::Build { corpus_id, config } => build_output(&db_arc, &corpus_id, &config)?,
         KbCommand::Report {
             corpus_id,
             json,
@@ -271,6 +271,69 @@ pub fn build_cmd(db: &dyn StorageBackend, corpus_id: &str, config: &Path) -> Res
         out.push_str("same result as the last build; nothing stored\n");
     }
     Ok(out)
+}
+
+/// What `calli kb build` prints: the build summary, then how many entities'
+/// purposes were made with a grounding that the new snapshot changed. Neither
+/// step calls an LLM.
+pub fn build_output(
+    db: &Arc<dyn StorageBackend>,
+    corpus_id: &str,
+    config: &Path,
+) -> Result<String> {
+    let mut out = build_cmd(db.as_ref(), corpus_id, config)?;
+    match changed_grounding_hint(db, corpus_id) {
+        Ok(Some(hint)) => {
+            out.push_str(&hint);
+            out.push('\n');
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("warning: could not count entities with changed grounding: {e}"),
+    }
+    Ok(out)
+}
+
+/// How many entities have a purpose made with another observed grounding than
+/// the latest snapshot gives them (purpose pass only, as the facts-import hint
+/// does). `None` when the snapshot has no resolved run, so nothing is observed.
+pub fn changed_grounding_hint(
+    db: &Arc<dyn StorageBackend>,
+    corpus_id: &str,
+) -> Result<Option<String>> {
+    use callimachus_core::indexing::EntityFilter;
+    use callimachus_core::indexing::grounding::GroundingMode;
+    use callimachus_core::indexing::observations::has_resolved_run;
+    use callimachus_core::indexing::staleness::{StalePass, StaleReason, find_stale};
+
+    let Some((snapshot, _)) = build::latest(db.as_ref(), corpus_id)? else {
+        return Ok(None);
+    };
+    if !has_resolved_run(&snapshot) {
+        return Ok(None);
+    }
+    let corpus = db.corpus_require(corpus_id)?;
+    let adapter = crate::commands::index::resolve_adapter(
+        &corpus,
+        &crate::commands::index::default_registry(),
+    )?;
+    let changed = find_stale(
+        db,
+        &corpus,
+        adapter,
+        &[StalePass::Purpose],
+        &EntityFilter::All,
+        Some(GroundingMode::Observed),
+    )?
+    .iter()
+    .filter(|e| e.reason == StaleReason::GroundingChanged)
+    .count();
+    Ok(Some(if changed == 0 {
+        "0 entities have changed grounding (observed)".to_string()
+    } else {
+        format!(
+            "{changed} entities have changed grounding (observed); run `calli stale {corpus_id}` to list them"
+        )
+    }))
 }
 
 fn latest(
