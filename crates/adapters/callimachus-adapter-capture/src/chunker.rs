@@ -381,17 +381,21 @@ mod tests {
 
     #[test]
     fn host_extraction() {
-        let mut ev = NetworkEvent::default();
-        ev.event_type = Some("XHR".to_string());
-        ev.url = Some("https://network.curaspan.com/connect/restapi/user/123".to_string());
+        let ev = NetworkEvent {
+            event_type: Some("XHR".to_string()),
+            url: Some("https://network.curaspan.com/connect/restapi/user/123".to_string()),
+            ..Default::default()
+        };
         assert_eq!(ev.host(), "network.curaspan.com");
     }
 
     #[test]
     fn path_extraction_strips_query() {
-        let mut ev = NetworkEvent::default();
-        ev.event_type = Some("XHR".to_string());
-        ev.url = Some("https://api.example.com/users/456?include=details".to_string());
+        let ev = NetworkEvent {
+            event_type: Some("XHR".to_string()),
+            url: Some("https://api.example.com/users/456?include=details".to_string()),
+            ..Default::default()
+        };
         assert_eq!(ev.path(), "/users/456?include=details"); // path() returns before query strip
     }
 }

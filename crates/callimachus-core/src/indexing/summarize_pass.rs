@@ -106,7 +106,21 @@ pub async fn run(
             // Function chunks are grounded through the entity they define; file
             // and corpus levels stay ungrounded.
             let grounding = if level_kind == "function" {
-                function_grounding(db.as_ref(), &grounding_ctx, chunk)?
+                match function_grounding(db.as_ref(), &grounding_ctx, chunk) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        // Fail this chunk, not the pass: a changed grounding
+                        // must never come from a failed read.
+                        tracing::warn!("grounding for {} failed: {e}", chunk.id);
+                        stats.failed += 1;
+                        stats.errors.push(crate::storage::run_log::ChunkError {
+                            chunk_id: chunk.id.clone(),
+                            message: format!("grounding: {e}"),
+                        });
+                        log_progress(level_kind, i as u64 + 1, level_total);
+                        continue;
+                    }
+                }
             } else {
                 None
             };

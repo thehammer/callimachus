@@ -3,7 +3,7 @@
 //! source is a small synthetic bundle in a temp dir. No LLM is involved.
 
 #[path = "../../../callimachus-core/tests/common/kb_runs.rs"]
-mod kb_runs;
+pub(super) mod kb_runs;
 
 use std::path::{Path, PathBuf};
 

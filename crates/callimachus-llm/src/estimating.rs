@@ -42,6 +42,8 @@ pub fn estimate_output_tokens(max_tokens: Option<u32>) -> u64 {
 struct Counters {
     calls: AtomicU64,
     input_tokens: AtomicU64,
+    /// Input tokens from prompt size alone, without the per-call overhead.
+    raw_input_tokens: AtomicU64,
     output_tokens: AtomicU64,
 }
 
@@ -72,6 +74,9 @@ impl LlmProvider for EstimatingProvider {
             Ordering::SeqCst,
         );
         self.counters
+            .raw_input_tokens
+            .fetch_add(estimate_input_tokens(req.prompt.len(), 0), Ordering::SeqCst);
+        self.counters
             .output_tokens
             .fetch_add(estimate_output_tokens(req.max_tokens), Ordering::SeqCst);
         Ok(CompletionResponse {
@@ -95,6 +100,7 @@ impl LlmProvider for EstimatingProvider {
         ProviderUsage {
             input_tokens: self.counters.input_tokens.load(Ordering::SeqCst),
             output_tokens: self.counters.output_tokens.load(Ordering::SeqCst),
+            estimated_input_tokens: self.counters.raw_input_tokens.load(Ordering::SeqCst),
             calls: self.counters.calls.load(Ordering::SeqCst),
             ..ProviderUsage::default()
         }
@@ -103,6 +109,7 @@ impl LlmProvider for EstimatingProvider {
     fn reset_usage(&self) {
         self.counters.calls.store(0, Ordering::SeqCst);
         self.counters.input_tokens.store(0, Ordering::SeqCst);
+        self.counters.raw_input_tokens.store(0, Ordering::SeqCst);
         self.counters.output_tokens.store(0, Ordering::SeqCst);
     }
 

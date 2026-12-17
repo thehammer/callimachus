@@ -26,6 +26,13 @@ pub const DISASSEMBLY_HINT: &str = "The disassembly of the same routine follows 
 pub const GROUNDING_INSTRUCTION: &str =
     "Use the names from the verified context (e.g. obj.x, the port names) in your answer.";
 
+/// Start of the observation sub-header in a grounding block (the core crate's
+/// `observations::SUBHEADER`); its presence adds [`OBSERVED_INSTRUCTION`].
+pub const OBSERVED_MARKER: &str = "Observed in recorded runs";
+
+/// Sentence added after [`GROUNDING_INSTRUCTION`] when the block carries observations.
+pub const OBSERVED_INSTRUCTION: &str = "Lines under 'Observed in recorded runs' come from executing the program; prefer them over guesses about when the routine runs, and do not claim behaviour for blocks listed as never reached.";
+
 /// The grounding block as a prompt section (`"\n<block>\n"`), or empty when
 /// there is none, so ungrounded prompts stay byte-identical.
 pub fn grounding_section(grounding: Option<&str>) -> String {
@@ -37,10 +44,12 @@ pub fn grounding_section(grounding: Option<&str>) -> String {
 
 /// `"\n<instruction>"` when there is a grounding block, otherwise empty.
 pub fn grounding_instruction(grounding: Option<&str>) -> String {
-    if grounding.is_some_and(|g| !g.trim().is_empty()) {
-        format!("\n{GROUNDING_INSTRUCTION}")
-    } else {
-        String::new()
+    match grounding.filter(|g| !g.trim().is_empty()) {
+        Some(g) if g.lines().any(|l| l.starts_with(OBSERVED_MARKER)) => {
+            format!("\n{GROUNDING_INSTRUCTION} {OBSERVED_INSTRUCTION}")
+        }
+        Some(_) => format!("\n{GROUNDING_INSTRUCTION}"),
+        None => String::new(),
     }
 }
 

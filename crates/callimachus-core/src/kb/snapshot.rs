@@ -180,6 +180,10 @@ pub struct DispatchObservation {
     pub observed: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highest: Option<u32>,
+    /// Decoded entry targets in index order (`None` = undecodable entry), so a
+    /// routine can tell at which indices of the table it is the target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<Option<u64>>,
 }
 
 /// Byte classes, in precedence order.

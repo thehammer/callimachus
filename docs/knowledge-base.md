@@ -239,7 +239,7 @@ cached by its file hashes, so a rebuild with unchanged runs does not parse them 
 fill run that ends before it starts, or a table whose `width * count` overflows, fails the build
 with a message; a fill byte over 255 fails bundle loading.
 
-Migrations are forward-only: `020` and `021` apply in order on a fresh store and on a schema-19
+Migrations are forward-only: `020` and `021` (and `022`, the stored estimates) apply in order on a fresh store and on a schema-19
 store, and there is no down step.
 
 ## The report
@@ -313,6 +313,91 @@ nothing (saying so) when there is no hidden code:
 ```json
 {"format":1,"kind":"code-seeds","seeds":[{"address":"0x00a120","reason":"executed in run w-items-run frame 1204, entered from 0x0021a8"}]}
 ```
+
+## Observations in grounding
+
+`--grounding observed` (see [facts.md](facts.md) for the other modes) is `full` plus
+what the recorded evidence runs showed about the routine, so the summarize, purpose and
+contract passes name the observed states, the reached and unreached paths and the callers
+instead of guessing. It is the default when the corpus has a snapshot with at least one
+resolved run. `none`, `facts` and `full` produce the same prompts and hashes as before.
+Asking for `observed` without such a snapshot is an error. Artifacts stay `inferred`.
+
+### The lines
+
+After the fact lines, a function entity that the snapshot knows gets a sub-header and at
+most 6 lines, in this order, each only when it applies:
+
+```
+Observed in recorded runs (absence is not proof):
+- observed running in states: play, respawn-pre-roll
+- blocks: 7 of 9 reached; never reached: 0x002560-0x00257f, 0x0025a0-0x0025b3
+- entered from routines: FUN_000004c2 (0x0004c2), FUN_00002158 (0x002158)
+- dispatched through table 0x002188 (indices observed: 0-3)
+- topics: pickups (by edge), weapons (by fact)
+```
+
+| Line | Rule |
+|---|---|
+| `observed running in states: a, b` | named states of the routine, sorted; `observed running in no named state` when it ran only outside them; omitted when the config names no states |
+| `never observed running in any recorded run` | a static-only routine; it replaces the three lines after it |
+| `blocks: R of N reached; never reached: ranges` | block-level coverage; adjacent static-only blocks are one range; at most 4 ranges, then ` and N more`; omitted without a block list |
+| `entered from routines: ...` | the routines holding the `from` of the entering edges (the snapshot's first 8), sorted by address, at most 4, then ` and N more`; instruction addresses are not shown |
+| `dispatched through table T (indices observed: 0-3)` | for each code table (at most 3, then ` and N more`) in which the routine is the target at observed indices; only the indices where the routine is the target |
+| `topics: t (by fact), u (by edge)` | the routine's topics, sorted by topic name |
+
+The section has its own budget of 800 characters (sub-header included); a line that
+would overflow it, and those after it, are dropped. In `observed` mode a block can
+therefore reach 2,500 + 800 characters. With no fact lines the block is the
+observation section alone.
+
+When the block carries observations, the prompt adds one sentence: "Lines under 'Observed
+in recorded runs' come from executing the program; prefer them over guesses about when
+the routine runs, and do not claim behaviour for blocks listed as never reached."
+
+### Stability
+
+The grounding hash covers the whole block, so [propagation](facts.md#propagation) re-derives
+an entity only when its lines change. The lines therefore carry only the *qualitative*
+picture: never frame numbers, run ids, run counts or frame counts. Adding a run that
+executes only blocks already reached, in states already seen, from callers already seen,
+changes no hash: `calli stale` lists nothing and an index run makes no LLM call. A run that
+reaches one new block of a routine changes that routine's hash only. (A routine with more
+than 8 entering edges can change its entered-from line when a new run's edge sorts among the
+snapshot's first 8; the snapshot keeps the earliest.)
+
+`calli kb build` ends with `N entities have changed grounding (observed); run calli stale
+<corpus> to list them` (purpose pass only; `0 entities have changed grounding (observed)`
+when none), and still makes no LLM call.
+
+### Entity filter clauses
+
+`--entities` (for `calli index`, `calli stale`, `calli inspect artifacts`) accepts, from the
+latest snapshot:
+
+- `kb-topic:<topic>`: routines of that topic, by fact or by edge;
+- `kb-player-facing`: routines in the player-facing topics.
+
+`--entities kb-topic:weapons --entities kb-topic:pickups` selects both. Either clause fails
+with a message when the corpus has no snapshot.
+
+### Calibrated estimate
+
+`calli index ... --estimate` renders every prompt exactly as the run would, in the selected
+grounding mode, and counts input tokens with one rule (characters / 3.5, rounded up, plus the
+provider's per-call overhead). Each real LLM pass records, in the run log, its calls, actual
+input and output tokens, the input tokens the rule predicted, and its entity-selection digest.
+
+For a pass and model, once the run log holds at least 20 completed calls (with recorded
+tokens), the estimate uses their mean output tokens per call and their actual/predicted input
+ratio, and the table says `calibrated from N calls`. With fewer it uses the defaults (half of
+`max_tokens` as output) and says `uncalibrated`. Cost uses the price table in
+`callimachus-llm`'s `pricing.rs`; subscription providers get the API-equivalent figure,
+labelled so.
+
+The estimate is stored per (corpus, pass, selection digest). `calli inspect runs <corpus>`
+shows each run's actual calls, tokens and cost next to the estimate made for the same pass and
+selection (same `--entities` and `--grounding` flags) in the 24 hours before it.
 
 ## MCP tools
 

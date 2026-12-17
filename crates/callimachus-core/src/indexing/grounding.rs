@@ -18,6 +18,8 @@ use crate::corrections::facts::FactRecord;
 use crate::corrections::layouts;
 use crate::corrections::types::{CorrectionKind, EntityLinkKind};
 use crate::error::Result;
+use crate::indexing::observations::{self, Observations};
+use crate::kb::snapshot::Snapshot;
 use crate::query::collection_service::EntityLinkIndex;
 use crate::storage::{EdgeDirection, StorageBackend};
 use crate::types::{Corpus, Entity};
@@ -27,7 +29,9 @@ pub const HEADER: &str = "Verified context from the project's fact base (prefer 
 
 /// Most fact lines in one block.
 pub const MAX_LINES: usize = 40;
-/// Most characters in one block (header and omitted line included).
+/// Most characters in one block (header and omitted line included). In
+/// `observed` mode the observation section adds up to
+/// [`observations::OBSERVATION_BUDGET`] on top.
 pub const MAX_CHARS: usize = 2_500;
 
 /// Room kept for the trailing `- … N more omitted` line.
@@ -43,6 +47,9 @@ pub enum GroundingMode {
     Facts,
     /// The block plus source with struct fields named after layouts.
     Full,
+    /// `Full` plus what recorded evidence runs showed about the routine (see
+    /// [`observations`]). Needs a knowledge-base snapshot with a resolved run.
+    Observed,
 }
 
 impl GroundingMode {
@@ -51,6 +58,7 @@ impl GroundingMode {
             GroundingMode::None => "none",
             GroundingMode::Facts => "facts",
             GroundingMode::Full => "full",
+            GroundingMode::Observed => "observed",
         }
     }
 }
@@ -63,8 +71,9 @@ impl FromStr for GroundingMode {
             "none" => Ok(GroundingMode::None),
             "facts" => Ok(GroundingMode::Facts),
             "full" => Ok(GroundingMode::Full),
+            "observed" => Ok(GroundingMode::Observed),
             other => Err(format!(
-                "unknown grounding mode `{other}` (expected none, facts or full)"
+                "unknown grounding mode `{other}` (expected none, facts, full or observed)"
             )),
         }
     }
@@ -145,6 +154,8 @@ pub struct GroundingContext {
     mask: Option<u64>,
     regions: Vec<RegionFact>,
     constants: Vec<ConstantFact>,
+    /// The latest knowledge-base snapshot, in `observed` mode only.
+    observations: Option<Observations>,
     /// The mode this pass runs in.
     pub mode: GroundingMode,
     with_context: AtomicU64,
@@ -154,8 +165,10 @@ pub struct GroundingContext {
 impl GroundingContext {
     /// Load the corpus's facts, the reference corpora of every collection it
     /// belongs to, and the links between them. `requested` of `None` applies the
-    /// default rule: `Full` when the corpus has any fact or reference link,
-    /// otherwise `None`.
+    /// default rule: `Observed` when the corpus has a knowledge-base snapshot
+    /// with at least one resolved run, else `Full` when it has any fact or
+    /// reference link, otherwise `None`. An explicit `Observed` without such a
+    /// snapshot is an error.
     pub fn load(
         db: Arc<dyn StorageBackend>,
         corpus: &Corpus,
@@ -197,13 +210,27 @@ impl GroundingContext {
                 }
             }
         }
-        let mode = requested.unwrap_or_else(|| {
-            if !engine.facts_in_corpus(&corpus_id).is_empty() || has_reference_link {
-                GroundingMode::Full
-            } else {
-                GroundingMode::None
+        let snapshot = if requested.is_none_or(|m| m == GroundingMode::Observed) {
+            load_snapshot(db.as_ref(), &corpus_id)?
+        } else {
+            None
+        };
+        let observable = snapshot
+            .as_ref()
+            .is_some_and(observations::has_resolved_run);
+        let mode = match requested {
+            Some(GroundingMode::Observed) if !observable => {
+                return Err(crate::error::CalError::Other(format!(
+                    "grounding observed needs a knowledge-base snapshot with a resolved run for corpus {corpus_id:?}: register runs and run `calli kb build`"
+                )));
             }
-        });
+            Some(mode) => mode,
+            None if observable => GroundingMode::Observed,
+            None if !engine.facts_in_corpus(&corpus_id).is_empty() || has_reference_link => {
+                GroundingMode::Full
+            }
+            None => GroundingMode::None,
+        };
         if mode == GroundingMode::None {
             return Ok(Self::empty(db, adapter, corpus_id));
         }
@@ -271,6 +298,9 @@ impl GroundingContext {
             mask,
             regions,
             constants,
+            observations: snapshot
+                .filter(|_| mode == GroundingMode::Observed)
+                .map(Observations::new),
             mode,
             with_context: AtomicU64::new(0),
             lines: AtomicU64::new(0),
@@ -292,6 +322,7 @@ impl GroundingContext {
             mask: None,
             regions: vec![],
             constants: vec![],
+            observations: None,
             mode: GroundingMode::None,
             with_context: AtomicU64::new(0),
             lines: AtomicU64::new(0),
@@ -334,7 +365,17 @@ pub fn build(
         GroundingMode::Facts => (render(&collect_lines(ctx, entity, content)?), None),
         GroundingMode::Full => (
             render(&collect_lines(ctx, entity, content)?),
-            annotate(ctx, entity, content),
+            annotate(ctx, entity, content)?,
+        ),
+        GroundingMode::Observed => (
+            with_observations(
+                render(&collect_lines(ctx, entity, content)?),
+                ctx.observations
+                    .as_ref()
+                    .map(|o| o.section(&entity.id))
+                    .unwrap_or_default(),
+            ),
+            annotate(ctx, entity, content)?,
         ),
     };
     let mut hasher = Sha256::new();
@@ -356,18 +397,42 @@ pub fn build(
     })
 }
 
-fn annotate(ctx: &GroundingContext, entity: &Entity, content: &str) -> Option<String> {
-    let language = entity
-        .first_location
-        .as_ref()
-        .and_then(|l| ctx.db.chunk_get_by_uri(&l.uri()).ok().flatten())
-        .and_then(|c| c.language)?;
+/// The fact block followed by the observation section (each may be empty).
+fn with_observations(facts: String, observed: String) -> String {
+    match (facts.is_empty(), observed.is_empty()) {
+        (_, true) => facts,
+        (true, false) => observed,
+        (false, false) => format!("{facts}\n{observed}"),
+    }
+}
+
+/// The corpus's latest knowledge-base snapshot, if it has one.
+fn load_snapshot(db: &dyn StorageBackend, corpus_id: &str) -> Result<Option<Snapshot>> {
+    match db.kb_snapshot_latest(corpus_id, 1)?.into_iter().next() {
+        Some(row) => Ok(Some(serde_json::from_str(&row.body)?)),
+        None => Ok(None),
+    }
+}
+
+/// Source with struct fields named, when that changes it. A failed chunk read
+/// is an error (it fails this entity), never a silently different grounding.
+fn annotate(ctx: &GroundingContext, entity: &Entity, content: &str) -> Result<Option<String>> {
+    let Some(location) = entity.first_location.as_ref() else {
+        return Ok(None);
+    };
+    let Some(language) = ctx
+        .db
+        .chunk_get_by_uri(&location.uri())?
+        .and_then(|c| c.language)
+    else {
+        return Ok(None);
+    };
     let fields = layouts::field_names_for(&ctx.engine, &entity.canonical_name);
     if fields.is_empty() {
-        return None;
+        return Ok(None);
     }
     let annotated = ctx.adapter.annotate_source(content, &language, &fields);
-    (annotated != content).then_some(annotated)
+    Ok((annotated != content).then_some(annotated))
 }
 
 /// Lines in priority order, deduplicated, not yet capped. Within a priority

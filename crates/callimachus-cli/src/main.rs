@@ -102,7 +102,8 @@ enum Command {
         stable_sampling: bool,
         /// Restrict the LLM passes to a subset of entities (repeatable; clauses OR).
         /// Clauses: name:<glob>, kind:<kind>, id:<id or name>, callers-of:<name>,
-        /// callees-of:<name>, touches:<name>, @<file> (one clause per line).
+        /// callees-of:<name>, touches:<name>, kb-topic:<topic>, kb-player-facing,
+        /// @<file> (one clause per line).
         #[arg(long = "entities")]
         entities: Vec<String>,
         /// Stop the run after this many LLM calls (resume by re-running).
@@ -119,10 +120,12 @@ enum Command {
         #[arg(long)]
         estimate: bool,
         /// How much of the fact base goes into the summarize, purpose and
-        /// contract prompts: none, facts (verified-context block) or full
-        /// (block plus field-annotated source). Default: full when the corpus
-        /// has facts or reference links, otherwise none.
-        #[arg(long, value_parser = ["none", "facts", "full"])]
+        /// contract prompts: none, facts (verified-context block), full
+        /// (block plus field-annotated source) or observed (full plus what
+        /// recorded evidence runs showed). Default: observed when the corpus
+        /// has a knowledge-base snapshot with a resolved run, else full when
+        /// it has facts or reference links, otherwise none.
+        #[arg(long, value_parser = ["none", "facts", "full", "observed"])]
         grounding: Option<String>,
     },
 
@@ -268,7 +271,8 @@ enum Command {
         stable_sampling: bool,
         /// Restrict the LLM passes to a subset of entities (repeatable; clauses OR).
         /// Clauses: name:<glob>, kind:<kind>, id:<id or name>, callers-of:<name>,
-        /// callees-of:<name>, touches:<name>, @<file> (one clause per line).
+        /// callees-of:<name>, touches:<name>, kb-topic:<topic>, kb-player-facing,
+        /// @<file> (one clause per line).
         #[arg(long = "entities")]
         entities: Vec<String>,
         /// Stop the run after this many LLM calls (resume by re-running).
@@ -285,10 +289,12 @@ enum Command {
         #[arg(long)]
         estimate: bool,
         /// How much of the fact base goes into the summarize, purpose and
-        /// contract prompts: none, facts (verified-context block) or full
-        /// (block plus field-annotated source). Default: full when the corpus
-        /// has facts or reference links, otherwise none.
-        #[arg(long, value_parser = ["none", "facts", "full"])]
+        /// contract prompts: none, facts (verified-context block), full
+        /// (block plus field-annotated source) or observed (full plus what
+        /// recorded evidence runs showed). Default: observed when the corpus
+        /// has a knowledge-base snapshot with a resolved run, else full when
+        /// it has facts or reference links, otherwise none.
+        #[arg(long, value_parser = ["none", "facts", "full", "observed"])]
         grounding: Option<String>,
     },
 
@@ -355,8 +361,8 @@ enum InspectCommand {
     Grounding {
         corpus_id: String,
         name_or_id: String,
-        /// none, facts or full (default: the corpus default).
-        #[arg(long, value_parser = ["none", "facts", "full"])]
+        /// none, facts, full or observed (default: the corpus default).
+        #[arg(long, value_parser = ["none", "facts", "full", "observed"])]
         mode: Option<String>,
     },
     /// Dump the LLM artifacts (summary, purpose, contract) per entity, for evaluation.
@@ -900,32 +906,10 @@ fn run_inspect(sub: InspectCommand, db: Arc<dyn StorageBackend>) -> Result<()> {
         }
 
         InspectCommand::Runs { corpus_id, limit } => {
-            let cap = limit.unwrap_or(20);
-            let runs = db.as_ref().run_latest(&corpus_id, cap)?;
-            let mut table = output::Table::new(vec![
-                "PASS", "STATUS", "STARTED", "CHUNKS", "ENTITIES", "COST",
-            ]);
-            for run in runs.iter().take(cap) {
-                let chunks = format!(
-                    "{}/{}",
-                    run.stats.processed,
-                    run.stats.processed + run.stats.skipped + run.stats.failed
-                );
-                let cost = run
-                    .stats
-                    .cost_usd
-                    .map(|c| format!("${:.2}", c))
-                    .unwrap_or_else(|| "-".to_string());
-                table.add_row(vec![
-                    run.pass.clone(),
-                    run.status.clone(),
-                    run.started_at.clone(),
-                    chunks,
-                    "-".to_string(),
-                    cost,
-                ]);
-            }
-            table.print();
+            print!(
+                "{}",
+                commands::inspect::runs_text(&corpus_id, limit.unwrap_or(20), db.as_ref())?
+            );
         }
 
         InspectCommand::Corrections { corpus_id } | InspectCommand::Scholia { corpus_id } => {

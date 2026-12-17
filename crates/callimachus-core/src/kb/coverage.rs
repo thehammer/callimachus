@@ -1061,6 +1061,7 @@ fn trace_edges(
             count: t.targets.as_ref().map_or(0, |v| v.len() as u64),
             highest: seen.iter().next_back().copied(),
             observed: seen.into_iter().collect(),
+            targets: t.targets.clone().unwrap_or_default(),
         })
         .collect();
     (routine_entries, dispatch)

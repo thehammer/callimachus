@@ -211,6 +211,11 @@ pub struct ProviderUsage {
     /// subscription calls are not billed, so `cost_usd` stays 0.
     pub equivalent_cost_usd: f64,
     pub calls: u64,
+    /// Input tokens estimated from the prompts' size alone (see
+    /// [`crate::estimating::estimate_input_tokens`], no per-call overhead), for
+    /// providers that count them: [`crate::EstimatingProvider`] and
+    /// [`crate::TallyProvider`]. Calibrates the next estimate against `input_tokens`.
+    pub estimated_input_tokens: u64,
     /// Calls that ended `max_tokens` with no text (`MaxTokensExhausted`).
     pub truncated_calls: u64,
     /// Calls the model refused (`Refused`).

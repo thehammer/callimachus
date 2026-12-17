@@ -34,6 +34,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/019_chunk_language.sql")),
         M::up(include_str!("../../migrations/020_grounding_hash.sql")),
         M::up(include_str!("../../migrations/021_knowledge_base.sql")),
+        M::up(include_str!("../../migrations/022_estimate_log.sql")),
     ])
 }
 

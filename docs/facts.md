@@ -269,16 +269,19 @@ the port names) in your answer."
 
 ### Modes
 
-`calli index <corpus> --grounding none|facts|full`:
+`calli index <corpus> --grounding none|facts|full|observed`:
 
 | Mode | Prompt gets |
 |---|---|
 | `none` | exactly what it got before facts existed |
 | `facts` | the verified-context block |
 | `full` | the block and source with fields named (`unaff_A2->x /* obj+0x10 s16 */`) |
+| `observed` | `full`, plus lines on what recorded evidence runs showed: see "Observations in grounding" in [knowledge-base.md](knowledge-base.md) |
 
-Without the flag, the mode is `full` when the corpus has any fact or reference
-link, otherwise `none`. Each pass logs `[purpose] grounding=full
+Without the flag, the mode is `observed` when the corpus has a knowledge-base
+snapshot with at least one resolved run, else `full` when the corpus has any
+fact or reference link, otherwise `none`. `--grounding observed` on a corpus
+without such a snapshot is an error. Each pass logs `[purpose] grounding=full
 entities_with_context=N avg_lines=M`, and `--estimate` includes the block in its
 prompt lengths.
 
@@ -290,7 +293,7 @@ touches: see "Propagation".
 ### Inspecting
 
 ```
-calli inspect grounding <corpus> <entity> [--mode none|facts|full]
+calli inspect grounding <corpus> <entity> [--mode none|facts|full|observed]
 ```
 
 prints the block and the annotated source for one entity, with no LLM call.

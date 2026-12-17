@@ -17,6 +17,11 @@ impl Table {
     }
 
     pub fn print(&self) {
+        print!("{}", self.render());
+    }
+
+    /// The table as text, one line per row, each ending in a newline.
+    pub fn render(&self) -> String {
         let col_count = self.headers.len();
         let mut widths: Vec<usize> = self.headers.iter().map(|h| h.len()).collect();
         for row in &self.rows {
@@ -41,12 +46,10 @@ impl Table {
             .collect::<Vec<_>>()
             .join("  ");
 
-        println!("{}", header_line);
-        println!("{}", sep_line);
-
+        let mut out = format!("{header_line}\n{sep_line}\n");
         if self.rows.is_empty() {
-            println!("(none)");
-            return;
+            out.push_str("(none)\n");
+            return out;
         }
 
         for row in &self.rows {
@@ -59,8 +62,10 @@ impl Table {
                 })
                 .collect::<Vec<_>>()
                 .join("  ");
-            println!("{}", line);
+            out.push_str(&line);
+            out.push('\n');
         }
+        out
     }
 }
 
