@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::corrections::FactRecord;
 use crate::corrections::address::{apply_mask, parse_address};
 
-use super::code_map::{CodeFunction, CodeMap};
+use super::code_map::{CodeFunction, CodeMap, extent};
 use super::condition::{Condition, INPUT_VAR};
 use super::config::{ANY_STATE, KbConfig};
 use super::evidence::{EvidenceRun, Watch};
@@ -232,9 +232,9 @@ pub fn table_fact_width(fact: &FactRecord) -> Option<u64> {
         return Some(s);
     }
     let fields = fact.data.get("record")?.as_array()?;
-    let mut sum = 0;
+    let mut sum: u64 = 0;
     for f in fields {
-        sum += match f.get("size") {
+        sum = sum.checked_add(match f.get("size") {
             Some(_) => data_int(f, "size")?,
             None => match f.get("type").and_then(|t| t.as_str())? {
                 "u8" | "s8" | "i8" => 1,
@@ -242,7 +242,7 @@ pub fn table_fact_width(fact: &FactRecord) -> Option<u64> {
                 "u32" | "s32" | "i32" => 4,
                 _ => return None,
             },
-        };
+        })?;
     }
     (sum > 0).then_some(sum)
 }
@@ -353,10 +353,16 @@ pub fn join(input: &JoinInput) -> Snapshot {
     let (bytes, class_ranges) = classify_bytes(&claims, overlaps, code.program_size);
     let data_spans = data_spans(&class_ranges);
 
-    let observed = observe_coverage(&resolved, &blocks, &block_index, &data_spans);
+    let observed = observe_coverage(
+        &resolved,
+        &blocks,
+        &block_index,
+        &data_spans,
+        code.program_size,
+    );
     apply_block_stats(&mut blocks, &observed.observations, &summaries, config);
 
-    let mut hidden = group_hidden_regions(observed.hidden_pcs, functions);
+    let (mut hidden, region_pcs) = group_hidden_regions(observed.hidden_pcs, functions);
     let routine_blocks = routine_blocks(&blocks);
     let (routine_entries, dispatch) = trace_edges(
         &resolved,
@@ -365,6 +371,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         &blocks,
         &routine_blocks,
         &mut hidden,
+        &region_pcs,
     );
 
     let routines = build_routines(
@@ -395,6 +402,8 @@ pub fn join(input: &JoinInput) -> Snapshot {
         blocks_in_bundle: code.blocks.is_some(),
         states: config.states.iter().map(|s| s.name.clone()).collect(),
         player_facing_topics: config.player_facing_topics.clone(),
+        variables: variables.clone(),
+        address_mask: input.address_mask,
         runs: summaries,
         routines,
         blocks,
@@ -484,6 +493,7 @@ fn build_blocks(code: &CodeMap) -> (Vec<Block>, BlockIndex) {
                     end: b.end,
                     pseudo: false,
                     reached: false,
+                    truncated_runs: Vec::new(),
                     stats: BTreeMap::new(),
                 });
             }
@@ -502,6 +512,7 @@ fn build_blocks(code: &CodeMap) -> (Vec<Block>, BlockIndex) {
                     end,
                     pseudo: true,
                     reached: false,
+                    truncated_runs: Vec::new(),
                     stats: BTreeMap::new(),
                 });
             }
@@ -533,6 +544,14 @@ fn apply_block_stats(
     for (b, stat) in block_stats(observations, &|_, _| true) {
         blocks[b].reached = true;
         blocks[b].stats.insert(ANY_STATE.to_string(), stat);
+    }
+    let truncated_runs: Vec<String> = summaries
+        .iter()
+        .filter(|s| s.resolved() && s.truncated.is_some())
+        .map(|s| s.id.clone())
+        .collect();
+    for b in blocks.iter_mut().filter(|b| !b.reached) {
+        b.truncated_runs = truncated_runs.clone();
     }
     for s in &config.states {
         let name = s.name.as_str();
@@ -643,11 +662,11 @@ fn table_claims(input: &JoinInput, claims: &mut Vec<Claim>) {
             .width
             .or_else(|| fact_at(t.address).and_then(table_fact_width));
         if let (Some(w), Some(n)) = (width, t.count)
-            && w * n > 0
+            && let Some(Some(end)) = extent(t.address, w, n)
         {
             claims.push(Claim {
                 start: t.address,
-                end: t.address + w * n - 1,
+                end,
                 class: TABLE,
                 label: format!("table {} {}", fmt_addr(t.address), t.name),
             });
@@ -661,11 +680,11 @@ fn table_claims(input: &JoinInput, claims: &mut Vec<Claim>) {
         ) else {
             continue;
         };
-        if w * n > 0 {
-            let a = apply_mask(a, mask);
+        let a = apply_mask(a, mask);
+        if let Some(Some(end)) = extent(a, w, n) {
             claims.push(Claim {
                 start: a,
-                end: a + w * n - 1,
+                end,
                 class: TABLE,
                 label: format!("table fact {}", f.id),
             });
@@ -683,7 +702,7 @@ fn asset_claims(input: &JoinInput, claims: &mut Vec<Claim>) {
         let range = match (data_int(&f.data, "start"), data_int(&f.data, "end")) {
             (Some(s), Some(e)) if e >= s => Some((s, e)),
             _ => match (data_int(&f.data, "address"), data_int(&f.data, "size")) {
-                (Some(a), Some(n)) if n > 0 => Some((a, a + n - 1)),
+                (Some(a), Some(n)) if n > 0 => a.checked_add(n - 1).map(|e| (a, e)),
                 _ => None,
             },
         };
@@ -814,7 +833,7 @@ struct Observed {
     observations: Vec<RunObservations>,
     /// Executed pcs in no block.
     hidden_pcs: PcSightings,
-    /// Executed pcs outside the run's code range.
+    /// Executed pcs outside the run's code range or the program image.
     outside: PcSightings,
     /// Block → `(frame, run, pc)` of the earliest mid-block execution.
     mid: BTreeMap<usize, (u64, String, u64)>,
@@ -827,6 +846,7 @@ fn observe_coverage(
     blocks: &[Block],
     block_index: &BlockIndex,
     data_spans: &[(u64, u64, usize)],
+    program_size: Option<u64>,
 ) -> Observed {
     let mut observed = Observed {
         observations: Vec::new(),
@@ -842,7 +862,10 @@ fn observe_coverage(
                 frame: row.first,
                 run: run.id.clone(),
             };
-            if row.pc < run.code_range.0 || row.pc > run.code_range.1 {
+            if row.pc < run.code_range.0
+                || row.pc > run.code_range.1
+                || program_size.is_some_and(|size| row.pc >= size)
+            {
                 note_pc(&mut observed.outside, row.pc, &run.id, here);
                 continue;
             }
@@ -886,15 +909,21 @@ fn observe_coverage(
 
 // ── Hidden regions ──────────────────────────────────────────────────────────
 
-/// Group executed hidden pcs into regions (gaps up to [`REGION_GAP`] merge),
-/// each tagged with the lowest-addressed function whose ranges it touches.
-fn group_hidden_regions(hidden_pcs: PcSightings, functions: &[CodeFunction]) -> Vec<HiddenRegion> {
+/// Group executed hidden pcs into regions (gaps up to [`REGION_GAP`] merge).
+/// A region is tagged with the lowest-addressed function whose ranges hold
+/// one of its executed pcs. Also returns each region's executed pcs.
+fn group_hidden_regions(
+    hidden_pcs: PcSightings,
+    functions: &[CodeFunction],
+) -> (Vec<HiddenRegion>, Vec<Vec<u64>>) {
     let mut hidden: Vec<HiddenRegion> = Vec::new();
+    let mut region_pcs: Vec<Vec<u64>> = Vec::new();
     for (pc, (runs_set, first)) in hidden_pcs {
         match hidden.last_mut() {
             Some(r) if pc - r.highest <= REGION_GAP => {
                 r.highest = pc;
                 r.pcs += 1;
+                region_pcs.last_mut().expect("parallel").push(pc);
                 for id in runs_set {
                     if !r.runs.contains(&id) {
                         r.runs.push(id);
@@ -904,34 +933,33 @@ fn group_hidden_regions(hidden_pcs: PcSightings, functions: &[CodeFunction]) -> 
                     r.first = first;
                 }
             }
-            _ => hidden.push(HiddenRegion {
-                lowest: pc,
-                highest: pc,
-                pcs: 1,
-                runs: runs_set.into_iter().collect(),
-                first,
-                entered_from: vec![],
-                inside: None,
-                entry: pc,
-            }),
+            _ => {
+                region_pcs.push(vec![pc]);
+                hidden.push(HiddenRegion {
+                    lowest: pc,
+                    highest: pc,
+                    pcs: 1,
+                    runs: runs_set.into_iter().collect(),
+                    first,
+                    entered_from: vec![],
+                    inside: None,
+                    entry: pc,
+                });
+            }
         }
     }
-    for r in &mut hidden {
+    for (r, pcs) in hidden.iter_mut().zip(&region_pcs) {
         r.runs.sort();
         r.inside = functions
             .iter()
-            .filter(|f| {
-                f.ranges
-                    .iter()
-                    .any(|&(a, b)| a <= r.highest && b >= r.lowest)
-            })
+            .filter(|f| pcs.iter().any(|&pc| f.contains(pc)))
             .min_by_key(|f| f.address)
             .map(|f| RoutineRef {
                 address: f.address,
                 name: f.name.clone(),
             });
     }
-    hidden
+    (hidden, region_pcs)
 }
 
 // ── Edges: routine entries, region entries, dispatch ───────────────────────
@@ -945,6 +973,7 @@ fn trace_edges(
     blocks: &[Block],
     routine_blocks: &RoutineBlocks,
     hidden: &mut [HiddenRegion],
+    region_pcs: &[Vec<u64>],
 ) -> (BTreeMap<u64, EntryMap>, Vec<DispatchObservation>) {
     let functions = &code.functions;
     let mut routine_entries: BTreeMap<u64, EntryMap> = BTreeMap::new();
@@ -970,9 +999,11 @@ fn trace_edges(
                 .is_some_and(|&i| functions[i].contains(pc))
         })
     };
+    // The region whose executed hidden pcs include `pc`. The region's span
+    // can hold known code merged across gaps, so membership is by pc.
     let region_of = |pc: u64| -> Option<usize> {
         let i = hidden.partition_point(|r| r.lowest <= pc);
-        (i > 0 && hidden[i - 1].highest >= pc).then(|| i - 1)
+        (i > 0 && region_pcs[i - 1].binary_search(&pc).is_ok()).then(|| i - 1)
     };
     let inside_routine = |f: &CodeFunction, pc: u64| {
         f.contains(pc)
@@ -994,17 +1025,16 @@ fn trace_edges(
                     e.first,
                 );
             }
-            if let Some(ri) = region_of(e.to) {
-                let r = &hidden[ri];
-                if e.from < r.lowest || e.from > r.highest {
-                    keep_earliest(
-                        region_entries.entry(ri).or_default(),
-                        e.from,
-                        e.to,
-                        &run.id,
-                        e.first,
-                    );
-                }
+            if let Some(ri) = region_of(e.to)
+                && region_of(e.from) != Some(ri)
+            {
+                keep_earliest(
+                    region_entries.entry(ri).or_default(),
+                    e.from,
+                    e.to,
+                    &run.id,
+                    e.first,
+                );
             }
             if let Some(hits) = dispatch_targets.get(&e.to) {
                 for &(ti, i) in hits {

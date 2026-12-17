@@ -6,6 +6,7 @@
 mod kb_runs;
 
 use callimachus_core::corrections::FactRecord;
+use callimachus_core::kb::build;
 use callimachus_core::kb::config::KbConfig;
 use callimachus_core::kb::coverage::{FactInput, JoinInput, RunInput, StaticEdge, join};
 use callimachus_core::kb::evidence::load_run;
@@ -222,7 +223,7 @@ fn a_block_seen_in_two_runs_counts_both_and_keeps_the_earliest_sighting() {
 fn without_a_block_list_each_routine_is_one_block_and_the_report_says_so() {
     let mut w = World::new();
     w.code.blocks = None;
-    w.code.program_size = Some(0x400);
+    w.code.program_size = Some(0x4000);
     let s = w.join_specs(&[run("r1").executes(&[0x1000], 10)]);
 
     assert!(!s.blocks_in_bundle);
@@ -316,7 +317,9 @@ fn hidden_code_inside_a_routines_range_names_that_routine() {
     assert_eq!(s.hidden.len(), 1);
     let inside = s.hidden[0].inside.as_ref().expect("inside a routine");
     assert_eq!((inside.address, inside.name.as_str()), (0x3000, "gamma"));
-    let text = report::report_text(&s, None, None);
+    // A region inside a routine is a review item: `show hidden` still lists
+    // it, saying where it is.
+    let text = report::expand_text(&s, "hidden", &plain()).unwrap();
     assert!(
         text.contains("inside routine 0x003000 gamma's range, not in its blocks"),
         "{text}"
@@ -1046,4 +1049,257 @@ fn the_order_runs_are_supplied_in_changes_nothing() {
         report::report_json(&forward, None, None).to_string(),
         report::report_json(&backward, None, None).to_string()
     );
+}
+
+// ── Review-fix pins ──────────────────────────────────────────────────────────
+
+// Program image size.
+
+#[test]
+fn a_pc_at_or_past_the_program_size_is_outside_the_image_never_hidden_or_seeded() {
+    let mut w = World::new();
+    w.code.program_size = Some(0x4000);
+    // 0x4000 is the first byte past the image; 0x5000 is further out.
+    let s = w.join_specs(&[run("r1").executes(&[0x1000, 0x4000, 0x5000], 10)]);
+
+    let outside: Vec<u64> = s.outside_image.iter().map(|o| o.pc).collect();
+    assert_eq!(outside, vec![0x4000, 0x5000]);
+    assert!(s.hidden.is_empty(), "{:?}", s.hidden);
+    assert!(
+        report::seeds(&s).is_none(),
+        "outside-image pcs are no seeds"
+    );
+    assert_eq!(expand(&s, "outside-image", &plain())["total"], 2);
+}
+
+#[test]
+fn the_last_byte_of_the_image_can_still_be_hidden_code() {
+    let mut w = World::new();
+    w.code.program_size = Some(0x4000);
+    let s = w.join_specs(&[run("r1").executes(&[0x3fff], 10)]);
+    assert!(s.outside_image.is_empty(), "{:?}", s.outside_image);
+    assert_eq!(s.hidden.len(), 1);
+}
+
+// Hidden regions inside a routine's range.
+
+#[test]
+fn a_hidden_region_inside_a_routine_is_a_review_item_not_hidden_code() {
+    // gamma's range runs to 0x30ff; its only block ends at 0x300f.
+    let s = World::new().join_specs(&[run("r1").executes(&[0x3080], 10)]);
+
+    assert_eq!(s.hidden.len(), 1);
+    assert!(s.hidden[0].inside.is_some());
+
+    let c = report::counts(&s, None);
+    assert_eq!(c.hidden, 0, "not counted as hidden code");
+    assert_eq!(c.review_hidden_inside, 1);
+    assert!(c.review_total() >= 1);
+
+    assert!(
+        report::seeds(&s).is_none(),
+        "the decompiler does not force it"
+    );
+    let text = report::report_text(&s, None, None);
+    assert!(text.contains("hidden code: 0 regions"), "{text}");
+    assert!(text.contains("hidden inside routines 1"), "{text}");
+    let listed = report::expand_text(&s, "hidden", &plain()).unwrap();
+    assert!(listed.contains("needs review"), "{listed}");
+}
+
+#[test]
+fn seeds_skip_regions_inside_routines_but_keep_the_others() {
+    let s = World::new().join_specs(&[run("r1").executes(&[0x3080, 0x6000], 10)]);
+    assert_eq!(s.hidden.len(), 2);
+    let c = report::counts(&s, None);
+    assert_eq!((c.hidden, c.review_hidden_inside), (1, 1));
+
+    let seeds = report::seeds(&s).expect("one region is outside every routine");
+    let addrs: Vec<&str> = seeds["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addrs, vec!["0x006000"]);
+}
+
+// Truncated runs.
+
+#[test]
+fn a_truncated_run_marks_the_blocks_it_did_not_reach() {
+    let s = World::new().join_specs(&[
+        run("r1").executes(&[0x1000], 10).truncated_at(300),
+        run("r2").executes(&[0x2000], 10),
+    ]);
+    assert!(block_at(&s, 0x1000).reached);
+    assert!(block_at(&s, 0x1000).truncated_runs.is_empty());
+    assert!(block_at(&s, 0x2000).truncated_runs.is_empty());
+    assert_eq!(block_at(&s, 0x1014).truncated_runs, vec!["r1"]);
+
+    let text = report::expand_text(&s, "blocks.static-only", &plain()).unwrap();
+    assert!(text.contains("truncated"), "{text}");
+    assert!(text.contains("r1"), "{text}");
+}
+
+#[test]
+fn without_a_truncated_run_no_block_mentions_truncation() {
+    let s = World::new().join_specs(&[run("r1").executes(&[0x1000], 10)]);
+    assert!(s.blocks.iter().all(|b| b.truncated_runs.is_empty()));
+    let text = report::expand_text(&s, "blocks.static-only", &plain()).unwrap();
+    assert!(!text.contains("truncated"), "{text}");
+}
+
+// Entering edges when known code sits inside a region's span.
+
+#[test]
+fn an_edge_from_known_code_between_two_hidden_pcs_enters_the_region() {
+    let mut w = World::new();
+    // delta's only block sits between the hidden pcs 0x5000 and 0x5010,
+    // which are close enough to merge into one region.
+    w.code
+        .functions
+        .push(func(0x5004, "delta", &[(0x5004, 0x500b)], true));
+    w.code
+        .blocks
+        .as_mut()
+        .unwrap()
+        .push(blk(0x5004, 0x5004, 0x500b));
+    let s = w.join_specs(&[run("r1")
+        .executes(&[0x5000, 0x5010], 10)
+        .edge(0x5008, 0x5010, 12) // delta falls into the hidden pc
+        .edge(0x5000, 0x5010, 13)]); // inside the region's own pcs
+
+    assert_eq!(s.hidden.len(), 1, "{:?}", s.hidden);
+    let from: Vec<u64> = s.hidden[0].entered_from.iter().map(|e| e.from).collect();
+    assert_eq!(from, vec![0x5008]);
+}
+
+// Validation and overflow.
+
+#[test]
+fn validate_refuses_a_block_a_fill_run_and_a_table_that_cannot_be_laid_out() {
+    assert!(base_map().validate().is_ok());
+
+    let mut m = base_map();
+    m.blocks.as_mut().unwrap().push(CodeBlock {
+        function: 0x1000,
+        start: 0x1010,
+        last: 0x1010,
+        end: 0x1008,
+        instructions: 1,
+        succ: vec![],
+        indirect: false,
+    });
+    assert!(m.validate().is_err(), "block ends before it starts");
+
+    let mut m = base_map();
+    m.fill.push(FillRun {
+        start: 0x80,
+        end: 0x70,
+        byte: 0,
+    });
+    assert!(m.validate().is_err(), "fill run ends before it starts");
+
+    let mut m = base_map();
+    m.tables.push(CodeTable {
+        entity_key: "tbl_big".into(),
+        name: "TBL_BIG".into(),
+        address: 0x9000,
+        kind: None,
+        code: false,
+        width: Some(1 << 63),
+        count: Some(4),
+        targets: None,
+        readers: vec![],
+    });
+    assert!(m.validate().is_err(), "width x count overflows");
+}
+
+#[test]
+fn table_and_asset_facts_with_overflowing_extents_claim_nothing_and_do_not_panic() {
+    let baseline = bytes_world().join(&[]);
+
+    let mut w = bytes_world();
+    w.code.tables.push(CodeTable {
+        entity_key: "tbl_huge".into(),
+        name: "TBL_HUGE".into(),
+        address: 0x80,
+        kind: None,
+        code: false,
+        width: Some(u64::MAX),
+        count: Some(2),
+        targets: None,
+        readers: vec![],
+    });
+    w.facts.extend([
+        fact(
+            "table.huge",
+            "table",
+            None,
+            json!({"space": "rom", "address": "0x90", "count": 4, "stride": "0x8000000000000000"}),
+            &[],
+        ),
+        fact(
+            "table.high",
+            "table",
+            None,
+            json!({"space": "rom", "address": "0xfffffffffffffff0", "count": 4, "stride": 8}),
+            &[],
+        ),
+        fact(
+            "asset.high",
+            "asset",
+            None,
+            json!({"space": "rom", "address": "0xfffffffffffffff0", "size": 0x100}),
+            &[],
+        ),
+    ]);
+    let s = w.join(&[]);
+
+    assert_eq!(s.bytes.counts, baseline.bytes.counts);
+    assert_eq!(s.bytes.overlaps.len(), baseline.bytes.overlaps.len());
+}
+
+#[test]
+fn building_with_an_invalid_code_map_is_an_error_not_a_panic() {
+    use callimachus_core::storage::{SqliteBackend, StorageBackend};
+    use callimachus_core::types::Corpus;
+
+    let db = SqliteBackend::open_in_memory().unwrap();
+    db.corpus_insert(&Corpus::new(
+        CORP.into(),
+        "Toy".into(),
+        "binary-export".into(),
+        "/nowhere".into(),
+    ))
+    .unwrap();
+    let mut code = base_map();
+    code.fill.push(FillRun {
+        start: 0x80,
+        end: 0x70,
+        byte: 0,
+    });
+    let err = build::compute(&db, CORP, &code, br#"{"format": 1}"#, "kb.json")
+        .expect_err("invalid code map");
+    assert!(err.to_string().contains("ends before it starts"), "{err}");
+    assert!(build::build(&db, CORP, &code, br#"{"format": 1}"#, "kb.json").is_err());
+}
+
+// Input digest.
+
+#[test]
+fn the_input_digest_changes_with_the_static_edges_and_the_address_mask() {
+    let code = base_map();
+    let digest = |edges: &[StaticEdge], mask: Option<u64>| {
+        build::input_digest(&code, &[], &[], edges, mask, b"{}")
+    };
+    let base = digest(&[], None);
+    assert_eq!(base, digest(&[], None), "stable for equal inputs");
+
+    let one = [edge("a", "calls", "b")];
+    assert_ne!(base, digest(&one, None), "only the edges differ");
+    assert_ne!(digest(&one, None), digest(&[edge("a", "calls", "c")], None));
+    assert_ne!(base, digest(&[], Some(0xff_ffff)), "only the mask differs");
+    assert_ne!(digest(&[], Some(0xff_ffff)), digest(&[], Some(0xff_fffe)));
 }

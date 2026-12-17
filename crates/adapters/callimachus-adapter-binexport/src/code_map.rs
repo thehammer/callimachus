@@ -113,7 +113,10 @@ pub fn code_map(root: &Path) -> Result<CodeMap> {
                     Ok((a, b))
                 })
                 .collect::<Result<Vec<_>>>()?,
-            _ => vec![(address, address + f.size.unwrap_or(1).max(1) - 1)],
+            _ => vec![(
+                address,
+                address.saturating_add(f.size.unwrap_or(1).max(1) - 1),
+            )],
         };
         let canonical = format!("0x{address:x}");
         out_functions.push(CodeFunction {
@@ -131,11 +134,15 @@ pub fn code_map(root: &Path) -> Result<CodeMap> {
         Some(rows) => Some(
             rows.into_iter()
                 .map(|b| {
+                    let (start, end) = (parse_address(&b.start)?, parse_address(&b.end)?);
+                    if end < start {
+                        bail!("blocks.jsonl: block {start:#x}-{end:#x} ends before it starts");
+                    }
                     Ok(CodeBlock {
                         function: parse_address(&b.function)?,
-                        start: parse_address(&b.start)?,
+                        start,
                         last: parse_address(&b.last)?,
-                        end: parse_address(&b.end)?,
+                        end,
                         instructions: b.instructions,
                         succ: b
                             .succ
@@ -181,11 +188,15 @@ pub fn code_map(root: &Path) -> Result<CodeMap> {
         .unwrap_or_default()
         .into_iter()
         .map(|r| {
-            Ok(FillRun {
-                start: parse_address(&r.start)?,
-                end: parse_address(&r.end)?,
-                byte: parse_address(&r.byte)? as u8,
-            })
+            let (start, end) = (parse_address(&r.start)?, parse_address(&r.end)?);
+            if end < start {
+                bail!("fill.jsonl: run {start:#x}-{end:#x} ends before it starts");
+            }
+            let byte = parse_address(&r.byte)?;
+            let byte = u8::try_from(byte).map_err(|_| {
+                anyhow::anyhow!("fill.jsonl: fill byte {byte:#x} at {start:#x} is over 255")
+            })?;
+            Ok(FillRun { start, end, byte })
         })
         .collect::<Result<Vec<_>>>()?;
 

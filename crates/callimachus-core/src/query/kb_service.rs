@@ -6,11 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::corrections::address::mask_from_config;
-use crate::kb::build::{STATIC_EDGE_KINDS, load_facts};
+use crate::kb::build::STATIC_EDGE_KINDS;
 use crate::kb::condition::{Condition, INPUT_VAR};
 use crate::kb::config::ANY_STATE;
-use crate::kb::coverage::{block_stats, matching_states, variable_addresses};
+use crate::kb::coverage::{block_stats, matching_states};
 use crate::kb::report::{self, ExpandOptions};
 use crate::kb::snapshot::{FirstSeen, Snapshot, fmt_addr};
 use crate::query::service::QueryService;
@@ -139,16 +138,9 @@ impl QueryService {
                     Ok(c) => c,
                     Err(e) => return ToolResult::invalid_input(format!("state: {e}")),
                 };
-                let corpus = match self.backend().corpus_require(&input.corpus_id) {
-                    Ok(c) => c,
-                    Err(e) => return ToolResult::error("internal_error", e.to_string(), false),
-                };
-                let mask = mask_from_config(&corpus.config);
-                let facts = match load_facts(self.backend().as_ref(), &input.corpus_id) {
-                    Ok(f) => f,
-                    Err(e) => return ToolResult::error("internal_error", e.to_string(), false),
-                };
-                let vars = variable_addresses(&facts, mask);
+                // Variables and the mask come from the build, not live facts.
+                let vars = &s.variables;
+                let mask = s.address_mask;
                 for v in cond.variables() {
                     if v != INPUT_VAR && !vars.contains_key(&v) {
                         return ToolResult::invalid_input(format!(
@@ -158,7 +150,7 @@ impl QueryService {
                 }
                 state_label = obj.clone();
                 for r in s.runs.iter().filter(|r| r.resolved()) {
-                    match matching_states(&cond, &r.watch, &r.states, &vars, mask) {
+                    match matching_states(&cond, &r.watch, &r.states, vars, mask) {
                         Ok(ks) => {
                             selected.insert(r.id.clone(), ks);
                         }

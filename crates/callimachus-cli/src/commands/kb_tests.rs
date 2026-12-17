@@ -126,8 +126,8 @@ fn reaches_last() -> RunSpec {
 
 fn hidden_code() -> RunSpec {
     RunSpec::new("r3", CART)
-        .executes(&[0x1000, 0x5000, 0x5004], 10)
-        .edge(0x1004, 0x5000, 12)
+        .executes(&[0x1000, 0x1800, 0x1804], 10)
+        .edge(0x1004, 0x1800, 12)
 }
 
 // ── runs ─────────────────────────────────────────────────────────────────────
@@ -212,6 +212,111 @@ fn run_commands_refuse_an_unknown_corpus() {
     let f = Fixture::new();
     assert!(runs_list(&f.db, "nope").is_err());
     assert!(runs_remove(&f.db, "nope", "r1").is_err());
+}
+
+// ── run paths and the evidence root ──────────────────────────────────────────
+
+fn set_evidence_root(f: &Fixture, root: Option<&Path>) {
+    let mut cfg = f.db.corpus_require(CORP).unwrap().config;
+    match root {
+        Some(r) => cfg["evidence_root"] = json!(r.to_str().unwrap()),
+        None => {
+            cfg.as_object_mut().unwrap().remove("evidence_root");
+        }
+    }
+    f.db.corpus_set_config(CORP, &cfg).unwrap();
+}
+
+fn stored_path(f: &Fixture, id: &str) -> String {
+    runs_list(&f.db, CORP)
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with(&format!("{id}\t")))
+        .unwrap_or_else(|| panic!("{id} not listed"))
+        .split('\t')
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_run_under_the_evidence_root_is_stored_relative_and_still_loads() {
+    let f = Fixture::new();
+    set_evidence_root(&f, Some(f.scratch.path()));
+    let dir = f.run(&reaches_first_two());
+    runs_add(&f.db, CORP, &[dir]).unwrap();
+
+    let stored = stored_path(&f, "r1");
+    assert!(Path::new(&stored).is_relative(), "{stored}");
+    assert!(stored.ends_with("r1"), "{stored}");
+
+    let out = build_cmd(&f.db, CORP, &f.config()).unwrap();
+    assert!(out.contains("routines 1 known (1 reached"), "{out}");
+    let report = report_cmd(&f.db, CORP, false, None).unwrap();
+    assert!(!report.contains("unresolved runs: r1"), "{report}");
+}
+
+#[test]
+fn a_run_outside_the_evidence_root_is_stored_absolute() {
+    let f = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
+    set_evidence_root(&f, Some(root.path()));
+    let dir = f.run(&reaches_first_two());
+    runs_add(&f.db, CORP, &[dir]).unwrap();
+
+    let stored = stored_path(&f, "r1");
+    assert!(Path::new(&stored).is_absolute(), "{stored}");
+    let out = build_cmd(&f.db, CORP, &f.config()).unwrap();
+    assert!(out.contains("routines 1 known (1 reached"), "{out}");
+}
+
+#[test]
+fn a_relative_run_path_without_an_evidence_root_is_unresolved_with_a_reason() {
+    let f = Fixture::new();
+    set_evidence_root(&f, Some(f.scratch.path()));
+    runs_add(&f.db, CORP, &[f.run(&reaches_first_two())]).unwrap();
+    assert!(Path::new(&stored_path(&f, "r1")).is_relative());
+
+    set_evidence_root(&f, None);
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let report = report_cmd(&f.db, CORP, false, None).unwrap();
+    assert!(report.contains("unresolved runs: r1:"), "{report}");
+    assert!(report.contains("evidence root"), "{report}");
+}
+
+// ── seeds and regions inside routines ────────────────────────────────────────
+
+#[test]
+fn seeds_for_hidden_code_inside_a_routine_say_there_is_nothing_to_seed() {
+    let f = Fixture::new();
+    // Drop the last block: 0x1014-0x101f stays in the routine's range but is
+    // in no block, so executing there is hidden code inside the routine.
+    write(
+        f._bundle.path(),
+        "blocks.jsonl",
+        &[
+            ("0x001000", "0x001008", "0x001009"),
+            ("0x00100a", "0x001012", "0x001013"),
+        ]
+        .iter()
+        .map(|(s, l, e)| {
+            format!(
+                "{}\n",
+                json!({"function":"0x001000","start":s,"last":l,"end":e,"instructions":3,"succ":[],"indirect":false})
+            )
+        })
+        .collect::<String>(),
+    );
+    let spec = RunSpec::new("r5", CART).executes(&[0x1000, 0x1018], 10);
+    runs_add(&f.db, CORP, &[f.run(&spec)]).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+
+    let out = f.scratch.path().join("seeds.json");
+    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    assert!(msg.contains("no hidden code"), "{msg}");
+    assert!(!out.exists(), "no file is written");
+    let report = report_cmd(&f.db, CORP, false, None).unwrap();
+    assert!(report.contains("hidden inside routines 1"), "{report}");
 }
 
 // ── build ────────────────────────────────────────────────────────────────────
@@ -380,7 +485,7 @@ fn seeds_writes_a_code_seeds_file_for_hidden_code() {
     let seeds = v["seeds"].as_array().unwrap();
     assert_eq!(seeds.len(), 1, "{v}");
     // Entered from 0x1004, so the seed is the edge's target.
-    assert_eq!(seeds[0]["address"], "0x005000");
+    assert_eq!(seeds[0]["address"], "0x001800");
     assert!(
         seeds[0]["reason"].as_str().unwrap().contains("0x001004"),
         "{v}"

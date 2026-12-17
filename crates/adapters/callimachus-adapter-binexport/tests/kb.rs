@@ -547,6 +547,49 @@ fn the_code_map_digest_changes_when_the_bundle_changes() {
     assert_ne!(a, code_map(bundle.path()).unwrap().source_digest);
 }
 
+#[test]
+fn a_fill_byte_over_255_is_refused_with_a_clear_message() {
+    let bundle = tempfile::tempdir().unwrap();
+    write_bundle(bundle.path(), ALL);
+    write(
+        bundle.path(),
+        "fill.jsonl",
+        &jsonl(&[json!({"start":"0x001800","end":"0x0018ff","byte":"0x1ff"})]),
+    );
+    let err = format!("{:#}", code_map(bundle.path()).unwrap_err());
+    assert!(err.contains("fill"), "{err}");
+    assert!(err.contains("0x1ff") || err.contains("255"), "{err}");
+}
+
+#[test]
+fn a_block_that_ends_before_it_starts_is_refused_with_a_clear_message() {
+    let bundle = tempfile::tempdir().unwrap();
+    write_bundle(bundle.path(), ALL);
+    write(
+        bundle.path(),
+        "blocks.jsonl",
+        &jsonl(&[
+            json!({"function":"0x001000","start":"0x001010","last":"0x001010","end":"0x001008","instructions":1,"succ":[],"indirect":false}),
+        ]),
+    );
+    let err = format!("{:#}", code_map(bundle.path()).unwrap_err());
+    assert!(err.contains("blocks"), "{err}");
+    assert!(err.contains("before it starts"), "{err}");
+}
+
+#[test]
+fn a_fill_run_that_ends_before_it_starts_is_refused_with_a_clear_message() {
+    let bundle = tempfile::tempdir().unwrap();
+    write_bundle(bundle.path(), ALL);
+    write(
+        bundle.path(),
+        "fill.jsonl",
+        &jsonl(&[json!({"start":"0x0018ff","end":"0x001800","byte":"0xff"})]),
+    );
+    let err = format!("{:#}", code_map(bundle.path()).unwrap_err());
+    assert!(err.contains("before it starts"), "{err}");
+}
+
 // ── Query surface ────────────────────────────────────────────────────────────
 
 async fn built() -> (tempfile::TempDir, tempfile::TempDir, Arc<SqliteBackend>) {
@@ -867,4 +910,54 @@ async fn the_corpus_overview_omits_routine_counts_when_the_config_has_none() {
     }));
     assert_eq!(o.routines, None);
     assert_eq!(o.routines_without_c, None);
+}
+
+#[tokio::test]
+async fn code_by_state_with_an_inline_condition_uses_the_variables_of_the_build() {
+    let (_b, scratch, db) = built().await;
+    let ask = |db: &Arc<SqliteBackend>| {
+        let q = query(db);
+        let v = ok(q.code_by_state(CodeByStateInput {
+            corpus_id: CORP.into(),
+            state: json!({"var": "var.flow", "eq": 4}),
+            topic: None,
+            touches: None,
+            limit: None,
+        }));
+        routine_names(&v)
+    };
+    assert_eq!(ask(&db), vec!["weapon"]);
+
+    // Move the variable in the live facts: the build still says where it was.
+    let moved = scratch.path().join("moved.json");
+    std::fs::write(
+        &moved,
+        json!({"format": 1, "facts": [
+            {"id": "routine.weapon", "kind": "routine", "topic": "weapons", "summary": "Fires the weapon",
+             "data": {"space": "rom", "address": "0x001000", "role": "fires"},
+             "confidence": "confirmed", "evidence": ["test"]},
+            {"id": "var.flow", "kind": "variable", "topic": "flow", "summary": "Game flow",
+             "data": {"space": "wram", "address": "0xff0040"},
+             "confidence": "confirmed", "evidence": ["test"]},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    import(db.as_ref(), CORP, &[moved], false).unwrap();
+    assert_eq!(ask(&db), vec!["weapon"], "moved variable");
+
+    // Retract it: the stored build is still answerable.
+    let only_routine = scratch.path().join("only_routine.json");
+    std::fs::write(
+        &only_routine,
+        json!({"format": 1, "facts": [
+            {"id": "routine.weapon", "kind": "routine", "topic": "weapons", "summary": "Fires the weapon",
+             "data": {"space": "rom", "address": "0x001000", "role": "fires"},
+             "confidence": "confirmed", "evidence": ["test"]},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    import(db.as_ref(), CORP, &[only_routine], true).unwrap();
+    assert_eq!(ask(&db), vec!["weapon"], "retracted variable");
 }

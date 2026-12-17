@@ -215,7 +215,7 @@ pub fn show_cmd(
 pub fn seeds_cmd(db: &dyn StorageBackend, corpus_id: &str, out: &Path) -> Result<String> {
     let (s, _) = latest(db, corpus_id)?;
     match report::seeds(&s) {
-        None => Ok("no hidden code; no seeds file written\n".into()),
+        None => Ok("no hidden code to seed (regions inside a routine range are review items); no seeds file written\n".into()),
         Some(v) => {
             let n = v["seeds"].as_array().map_or(0, Vec::len);
             std::fs::write(out, format!("{}\n", serde_json::to_string_pretty(&v)?))

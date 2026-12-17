@@ -57,8 +57,10 @@ first emulated frame.
 
 - `source.script` and `source.scenario` may be `null`. `tools`, `source` and `min_pc` are
   recorded by the capture tool but not used by the join.
-- `truncated` is `null` or `{"frame": F, "reason": "max-pcs|max-edges|max-segments"}`. A
-  truncated run's recorded observations are still true; only absence in it means less.
+- `truncated` is `null` or `{"frame": F, "reason": "..."}`. `frame` is optional (a row cap may stop
+  capture without one) and `reason` is free text. A truncated run's recorded observations are
+  still true; only absence in it means less, so a block that is static-only while a resolved run
+  was truncated is flagged ("a run was truncated: ...") in the report.
 - `files` must list the four data files below and may list more (a golden trace); every
   listed file's hash is verified, extra names are otherwise ignored.
 - `input` is a pseudo-variable: the mask of buttons held during the frame, bit i for
@@ -84,7 +86,8 @@ is excluded from every count, and is listed with its reason:
 |---|---|
 | `missing: <file>` | the folder, `run.json`, or a listed file (or one of the four data files) is absent |
 | `unsupported format N` / `unsupported kind "K"` | `format` is not 1 / `kind` is not `coverage-run` |
-| `cartridge differs` | `cartridge.sha256` differs from the corpus config's `cartridge_sha256` (or the corpus has none) |
+| `cartridge differs` | `cartridge.sha256` differs from the corpus config's `cartridge_sha256` |
+| `corpus has no program hash` | the corpus config has no `cartridge_sha256` |
 | `hash mismatch: <file>` | a listed file's sha256 or byte size differs from `files` |
 | `malformed: <file>:<line>` | a data line does not parse (`malformed: run.json: …` for the run file) |
 | `id differs: run.json says "X"` | the folder's run id changed since it was registered |
@@ -160,10 +163,15 @@ and computes a snapshot. Everything is deterministic: sorted collections, no tim
   previous pc exceeds `0x20` bytes.
 - Each region records its lowest pc, pc count, runs, first `(run, frame)`, **entered from** (the
   `from` of edges whose `to` lies in the region and whose `from` does not; up to 8, earliest
-  first) and **where**: `inside routine X's range, not in its blocks`, or `outside every
-  routine`.
+  first) and **where**: `inside routine X's range, not in its blocks: needs review`, or
+  `outside every routine`. An edge enters a region when its `from` is not one of the region's
+  executed hidden pcs (the region's span can hold known code merged across gaps).
+- Regions inside a routine's range are **review items**, not hidden code: the decompiler does
+  not force them, so `kb seeds` skips them and the headline hidden count excludes them.
 - Its **seed** address is the `to` of the earliest entering edge, else its lowest pc.
-- Pcs outside `code_range` are listed separately as **executed outside the program image**.
+- Pcs outside `code_range`, or at or above the program size when it is known, are listed
+  separately as **executed outside the program image**. They are never hidden code and never
+  seeds.
 
 ### Dispatch observations
 
@@ -214,13 +222,25 @@ Each run state K maps to the named states its values satisfy (see Conditions).
 The build id is the first 12 hex digits of a sha256 over: the bundle's `manifest.json`,
 `blocks.jsonl`, `functions.jsonl`, `tables.jsonl` and `fill.jsonl` bytes; each resolved run's
 id and file hashes, sorted by id (unresolved runs by id and reason); the canonical JSON of the
-current non-retracted facts, sorted by id; and the config file bytes.
+current non-retracted facts, sorted by id; the static edges; the address mask; and the config
+file bytes.
 
 ### Storage
 
-`kb_runs` (corpus, run id, absolute path) and `kb_snapshots` (corpus, sequence, input digest,
+`kb_runs` (corpus, run id, path: relative to the corpus config's `evidence_root` when the folder
+is under it, absolute otherwise) and `kb_snapshots` (corpus, sequence, input digest,
 JSON body; the latest two per corpus are kept). A build whose result equals the latest stored
 snapshot stores nothing.
+
+### Cost and input checks
+
+Run files are hashed by streaming and only the four known data files are parsed. A parsed run is
+cached by its file hashes, so a rebuild with unchanged runs does not parse them again. A block or
+fill run that ends before it starts, or a table whose `width * count` overflows, fails the build
+with a message; a fill byte over 255 fails bundle loading.
+
+Migrations are forward-only: `020` and `021` apply in order on a fresh store and on a schema-19
+store, and there is no down step.
 
 ## The report
 

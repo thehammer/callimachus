@@ -1,4 +1,4 @@
--- Migration 020: knowledge-base evidence runs and build snapshots.
+-- Migration 021: knowledge-base evidence runs and build snapshots.
 --
 -- kb_runs registers evidence-run folders per corpus (the folders stay where
 -- they are; only the absolute path and the run id are stored).

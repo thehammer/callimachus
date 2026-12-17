@@ -1,8 +1,10 @@
 //! Evidence runs, format 1: one folder per run written by a capture tool.
 //! See `docs/knowledge-base.md`. Callimachus only reads these folders.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,7 +46,10 @@ pub struct Poke {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Truncation {
-    pub frame: u64,
+    /// The frame the capture stopped at, when it recorded one (a row cap
+    /// may stop capture without a frame).
+    #[serde(default)]
+    pub frame: Option<u64>,
     pub reason: String,
 }
 
@@ -169,7 +174,8 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
         .ok_or_else(|| malformed("no `cartridge.sha256`"))?;
     match cartridge_sha256 {
         Some(expected) if expected.eq_ignore_ascii_case(run_sha) => {}
-        _ => return Err("cartridge differs".into()),
+        Some(_) => return Err("cartridge differs".into()),
+        None => return Err("corpus has no program hash".into()),
     }
     let frames = v
         .get("frames")
@@ -192,10 +198,10 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
     let truncated = match v.get("truncated") {
         None | Some(Value::Null) => None,
         Some(t) => Some(Truncation {
-            frame: t
-                .get("frame")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| malformed("bad `truncated`"))?,
+            frame: match t.get("frame") {
+                None | Some(Value::Null) => None,
+                Some(f) => Some(f.as_u64().ok_or_else(|| malformed("bad `truncated`"))?),
+            },
             reason: t
                 .get("reason")
                 .and_then(Value::as_str)
@@ -212,9 +218,8 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
             return Err(format!("missing: {name}"));
         }
     }
-    // Verify every listed file, in name order.
+    // Verify every listed file by streaming, in name order.
     let mut files = BTreeMap::new();
-    let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (name, entry) in listed {
         if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
             return Err(malformed(&format!("bad file name {name:?}")));
@@ -224,10 +229,8 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
         let (Some(sha), Some(bytes)) = (sha, bytes) else {
             return Err(malformed(&format!("bad `files` entry for {name}")));
         };
-        let data = std::fs::read(dir.join(name)).map_err(|_| format!("missing: {name}"))?;
-        if data.len() as u64 != bytes
-            || !hex::encode(Sha256::digest(&data)).eq_ignore_ascii_case(sha)
-        {
+        let (len, digest) = hash_file(&dir.join(name)).map_err(|_| format!("missing: {name}"))?;
+        if len != bytes || !digest.eq_ignore_ascii_case(sha) {
             return Err(format!("hash mismatch: {name}"));
         }
         files.insert(
@@ -237,25 +240,107 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
                 bytes,
             },
         );
-        if RUN_FILES.contains(&name.as_str()) {
-            contents.insert(name.clone(), data);
-        }
     }
-    let text = |name: &str| -> Result<&str, String> {
-        std::str::from_utf8(&contents[name]).map_err(|_| format!("malformed: {name}:1"))
-    };
+    let parsed = parsed_data(dir, &files)?;
+    let ParsedData {
+        states,
+        timeline,
+        coverage,
+        edges,
+    } = (*parsed).clone();
 
+    Ok(EvidenceRun {
+        id,
+        path: dir.to_path_buf(),
+        system: str_of("system").unwrap_or("").to_string(),
+        frames,
+        code_range,
+        min_pc,
+        watch,
+        pokes,
+        truncated,
+        files,
+        states,
+        timeline,
+        coverage,
+        edges,
+    })
+}
+
+/// The parsed contents of a run's four data files.
+#[derive(Debug, Clone, Default)]
+struct ParsedData {
+    states: BTreeMap<u32, BTreeMap<String, i64>>,
+    timeline: Vec<Segment>,
+    coverage: Vec<CoverageRow>,
+    edges: Vec<EdgeRow>,
+}
+
+/// Parsed runs by the hashes of their data files: a rebuild with unchanged
+/// runs does not parse them again.
+fn parse_cache() -> &'static Mutex<HashMap<String, Arc<ParsedData>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<ParsedData>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+const PARSE_CACHE_MAX: usize = 32;
+
+fn parsed_data(dir: &Path, files: &BTreeMap<String, FileEntry>) -> Result<Arc<ParsedData>, String> {
+    let mut key = String::new();
+    for name in RUN_FILES {
+        key.push_str(&files[name].sha256);
+        key.push(':');
+    }
+    if let Ok(cache) = parse_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return Ok(hit.clone());
+    }
+    let parsed = Arc::new(parse_data(dir)?);
+    if let Ok(mut cache) = parse_cache().lock() {
+        if cache.len() >= PARSE_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, parsed.clone());
+    }
+    Ok(parsed)
+}
+
+/// Stream a file through sha256; returns its length and hex digest.
+fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut len = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        len += n as u64;
+    }
+    Ok((len, hex::encode(h.finalize())))
+}
+
+fn parse_data(dir: &Path) -> Result<ParsedData, String> {
+    let read = |name: &str| -> Result<String, String> {
+        let data = std::fs::read(dir.join(name)).map_err(|_| format!("missing: {name}"))?;
+        String::from_utf8(data).map_err(|_| format!("malformed: {name}:1"))
+    };
     let mut states = BTreeMap::new();
-    for_each_line(text("states.jsonl")?, "states.jsonl", |row: StateLine| {
+    for_each_line(&read("states.jsonl")?, "states.jsonl", |row: StateLine| {
         states.insert(row.state, row.values);
     })?;
     let mut timeline = Vec::new();
-    for_each_line(text("timeline.jsonl")?, "timeline.jsonl", |row: Segment| {
-        timeline.push(row)
-    })?;
+    for_each_line(
+        &read("timeline.jsonl")?,
+        "timeline.jsonl",
+        |row: Segment| timeline.push(row),
+    )?;
     let mut coverage = Vec::new();
     for_each_line_try(
-        text("coverage.jsonl")?,
+        &read("coverage.jsonl")?,
         "coverage.jsonl",
         |row: CoverageLine| {
             coverage.push(CoverageRow {
@@ -269,7 +354,7 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
         },
     )?;
     let mut edges = Vec::new();
-    for_each_line_try(text("edges.jsonl")?, "edges.jsonl", |row: EdgeLine| {
+    for_each_line_try(&read("edges.jsonl")?, "edges.jsonl", |row: EdgeLine| {
         edges.push(EdgeRow {
             from: parse_hex(&row.from)?,
             to: parse_hex(&row.to)?,
@@ -277,18 +362,7 @@ pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRu
         });
         Some(())
     })?;
-
-    Ok(EvidenceRun {
-        id,
-        path: dir.to_path_buf(),
-        system: str_of("system").unwrap_or("").to_string(),
-        frames,
-        code_range,
-        min_pc,
-        watch,
-        pokes,
-        truncated,
-        files,
+    Ok(ParsedData {
         states,
         timeline,
         coverage,

@@ -31,14 +31,35 @@ pub struct BuildOutcome {
     pub stored: bool,
 }
 
-/// Register a run folder: stores its absolute path and the id from its
-/// `run.json`. Returns the run id.
+/// The corpus's evidence root (`evidence_root` in the corpus config), when set.
+fn evidence_root(config: &serde_json::Value) -> Option<std::path::PathBuf> {
+    config
+        .get("evidence_root")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Register a run folder: stores the id from its `run.json` and the folder's
+/// path, relative to the corpus's evidence root when the folder is under it
+/// (absolute otherwise). Returns the run id.
 pub fn register_run(db: &dyn StorageBackend, corpus_id: &str, dir: &Path) -> Result<String> {
-    db.corpus_require(corpus_id)?;
+    let corpus = db.corpus_require(corpus_id)?;
     let abs = std::fs::canonicalize(dir)
         .map_err(|e| CalError::Other(format!("{}: {e}", dir.display())))?;
     let id = read_run_id(&abs).map_err(|e| CalError::Other(format!("{}: {e}", abs.display())))?;
-    db.kb_run_add(corpus_id, &id, &abs.display().to_string())?;
+    let stored = evidence_root(&corpus.config)
+        .and_then(|root| std::fs::canonicalize(root).ok())
+        .and_then(|root| abs.strip_prefix(&root).ok().map(Path::to_path_buf))
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_else(|| abs.display().to_string());
+    db.kb_run_add(corpus_id, &id, &stored)?;
     Ok(id)
 }
 
@@ -87,12 +108,24 @@ pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInpu
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let mut out = Vec::new();
-    for (id, path) in db.kb_run_list(corpus_id)? {
+    let root = evidence_root(&corpus.config);
+    for (id, stored) in db.kb_run_list(corpus_id)? {
+        let relative = Path::new(&stored).is_relative();
+        let path = match (&root, relative) {
+            (Some(root), true) => root.join(&stored).display().to_string(),
+            _ => stored.clone(),
+        };
         let unresolved = |reason: String| RunInput::Unresolved {
             id: id.clone(),
             path: path.clone(),
             reason,
         };
+        if relative && root.is_none() {
+            out.push(unresolved(
+                "run path is relative to the evidence root, which is not configured".into(),
+            ));
+            continue;
+        }
         out.push(match load_run(Path::new(&path), cartridge.as_deref()) {
             Ok(run) if run.id != id => {
                 unresolved(format!("id differs: run.json says {:?}", run.id))
@@ -106,11 +139,13 @@ pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInpu
 
 /// sha256 over the code map's source digest, each run's id and file hashes
 /// (unresolved runs by id and reason), the canonical JSON of the facts sorted
-/// by id, and the config bytes.
+/// by id, the static edges, the address mask and the config bytes.
 pub fn input_digest(
     code: &CodeMap,
     runs: &[RunInput],
     facts: &[FactInput],
+    edges: &[StaticEdge],
+    address_mask: Option<u64>,
     config_bytes: &[u8],
 ) -> String {
     let mut h = Sha256::new();
@@ -149,6 +184,17 @@ pub fn input_digest(
         );
         h.update(b"\n");
     }
+    h.update(b"\0edges\0");
+    for e in edges {
+        h.update(e.from.as_bytes());
+        h.update(b"\0");
+        h.update(e.kind.as_bytes());
+        h.update(b"\0");
+        h.update(e.to.as_bytes());
+        h.update(b"\n");
+    }
+    h.update(b"\0mask\0");
+    h.update(format!("{address_mask:?}").as_bytes());
     h.update(b"\0config\0");
     h.update(config_bytes);
     hex::encode(h.finalize())
@@ -162,6 +208,8 @@ pub fn compute(
     config_bytes: &[u8],
     config_file: &str,
 ) -> Result<Snapshot> {
+    code.validate()
+        .map_err(|e| CalError::Other(format!("invalid code map: {e}")))?;
     let corpus = db.corpus_require(corpus_id)?;
     let mask = mask_from_config(&corpus.config);
     let facts = load_facts(db, corpus_id)?;
@@ -174,7 +222,7 @@ pub fn compute(
         .map_err(|e| CalError::Other(e.to_string()))?;
     let runs = load_runs(db, corpus_id)?;
     let edges = static_edges(db, corpus_id)?;
-    let digest = input_digest(code, &runs, &facts, config_bytes);
+    let digest = input_digest(code, &runs, &facts, &edges, mask, config_bytes);
     Ok(join(&JoinInput {
         corpus_id,
         code,

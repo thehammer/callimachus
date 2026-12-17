@@ -433,3 +433,118 @@ fn a_config_of_another_format_or_not_json_is_refused() {
     let e = KbConfig::parse(b"{ nope", "kb.json", &|_| false).unwrap_err();
     assert_eq!(e.file, "kb.json");
 }
+
+// ── Review-fix pins ──────────────────────────────────────────────────────────
+
+#[test]
+fn a_truncation_without_a_frame_still_loads() {
+    let d = tempfile::tempdir().unwrap();
+
+    let dir = good_run(d.path());
+    edit_run_json(&dir, |v| v["truncated"] = json!({"reason": "row cap"}));
+    let run = load_run(&dir, Some(CART)).expect("no frame is fine");
+    let t = run.truncated.expect("still truncated");
+    assert_eq!((t.frame, t.reason.as_str()), (None, "row cap"));
+
+    edit_run_json(&dir, |v| {
+        v["truncated"] = json!({"frame": null, "reason": "row cap"})
+    });
+    let run = load_run(&dir, Some(CART)).expect("null frame is fine");
+    assert_eq!(run.truncated.unwrap().frame, None);
+
+    edit_run_json(&dir, |v| {
+        v["truncated"] = json!({"frame": 300, "reason": "budget"})
+    });
+    let run = load_run(&dir, Some(CART)).unwrap();
+    assert_eq!(run.truncated.unwrap().frame, Some(300));
+}
+
+#[test]
+fn a_corpus_without_a_program_hash_says_so_instead_of_blaming_the_cartridge() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = good_run(d.path());
+    let err = load_run(&dir, None).unwrap_err();
+    assert!(err.contains("corpus has no program hash"), "{err}");
+    assert!(!err.contains("cartridge differs"), "{err}");
+
+    let err = load_run(&dir, Some("0123abcd")).unwrap_err();
+    assert!(err.contains("cartridge differs"), "{err}");
+}
+
+// ── Cost of loading many large runs ──────────────────────────────────────────
+
+/// Rows per run: sized for debug builds, where hashing and parsing are slow.
+const ROWS: u64 = 6_000;
+
+/// A run with `rows` coverage rows (distinct pcs, so each run differs by `seed`).
+fn big_run(id: &str, rows: u64, seed: u64) -> RunSpec {
+    let mut spec = RunSpec::new(id, CART);
+    for i in 0..rows {
+        spec.coverage
+            .push((0x1000 + i * 2, 0, 3 + seed, 10 + i, 12 + i));
+    }
+    spec
+}
+
+#[test]
+fn reloading_unchanged_large_runs_is_cheap_and_a_changed_file_is_still_caught() {
+    use std::time::Instant;
+
+    let d = tempfile::tempdir().unwrap();
+    let dirs: Vec<_> = (0..6)
+        .map(|i| big_run(&format!("big{i}"), ROWS, i).write(d.path()))
+        .collect();
+
+    let timed = |dirs: &[std::path::PathBuf]| {
+        let t = Instant::now();
+        for dir in dirs {
+            let run = load_run(dir, Some(CART)).expect("loads");
+            assert_eq!(run.coverage.len() as u64, ROWS);
+        }
+        t.elapsed()
+    };
+    let cold = timed(&dirs);
+    let warm = timed(&dirs);
+    eprintln!("cold {cold:?}, warm {warm:?}");
+    assert!(cold.as_secs() < 60, "cold pass took {cold:?}");
+    assert!(
+        warm < cold,
+        "the second pass over unchanged runs is faster: cold {cold:?}, warm {warm:?}"
+    );
+
+    // A data file that changed after the first load is caught, whatever was
+    // cached: same path, same length, different bytes.
+    let victim = &dirs[0];
+    let path = victim.join("coverage.jsonl");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.iter().position(|&b| b == b'3').unwrap();
+    bytes[at] = b'4';
+    std::fs::write(&path, bytes).unwrap();
+    let err = load_run(victim, Some(CART)).unwrap_err();
+    assert!(err.starts_with("hash mismatch"), "{err}");
+    assert!(err.contains("coverage.jsonl"), "{err}");
+}
+
+#[test]
+fn what_a_run_loads_follows_its_files_not_its_path() {
+    let d = tempfile::tempdir().unwrap();
+    let first = RunSpec::new("same", CART)
+        .executes(&[0x1000], 10)
+        .write(d.path());
+    assert_eq!(load_run(&first, Some(CART)).unwrap().coverage.len(), 1);
+
+    // The folder is rewritten with different, validly hashed content: the
+    // new content must load, not the old.
+    let again = RunSpec::new("same", CART)
+        .executes(&[0x1000, 0x1004, 0x1008], 10)
+        .write(d.path());
+    assert_eq!(again, first);
+    assert_eq!(load_run(&again, Some(CART)).unwrap().coverage.len(), 3);
+
+    // The same content at another path loads identically.
+    let other = tempfile::tempdir().unwrap();
+    let copy = RunSpec::new("same", CART)
+        .executes(&[0x1000, 0x1004, 0x1008], 10)
+        .write(other.path());
+    assert_eq!(load_run(&copy, Some(CART)).unwrap().coverage.len(), 3);
+}

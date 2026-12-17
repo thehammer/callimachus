@@ -121,12 +121,17 @@ pub struct Counts {
     pub review_in_data: u64,
     pub review_overlaps: u64,
     pub review_mid_block: u64,
+    /// Hidden regions inside an existing routine's range.
+    pub review_hidden_inside: u64,
 }
 
 impl Counts {
     /// Items needing review: executed-in-data, overlaps and mid-block entries.
     pub fn review_total(&self) -> u64 {
-        self.review_in_data + self.review_overlaps + self.review_mid_block
+        self.review_in_data
+            + self.review_overlaps
+            + self.review_mid_block
+            + self.review_hidden_inside
     }
 }
 
@@ -159,7 +164,8 @@ pub fn counts(s: &Snapshot, topic: Option<&str>) -> Counts {
     c.blocks = blocks.len() as u64;
     c.blocks_reached = blocks.iter().filter(|b| b.reached).count() as u64;
     c.blocks_static_only = c.blocks - c.blocks_reached;
-    c.hidden = s.hidden.len() as u64;
+    c.review_hidden_inside = s.hidden.iter().filter(|h| h.inside.is_some()).count() as u64;
+    c.hidden = s.hidden.len() as u64 - c.review_hidden_inside;
     c.runs = s.runs.len() as u64;
     c.resolved = s.runs.iter().filter(|r| r.resolved()).count() as u64;
     c.unresolved = c.runs - c.resolved;
@@ -215,10 +221,23 @@ fn player_facing_static<'a>(
         .collect()
 }
 
+/// " (static-only may be a cut-short run: r1, r2)" or nothing.
+fn truncated_note(runs: &Value) -> String {
+    let ids: Vec<&str> = runs
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        String::new()
+    } else {
+        format!(" (a run was truncated: {})", ids.join(", "))
+    }
+}
+
 fn where_text(h: &HiddenRegion) -> String {
     match &h.inside {
         Some(r) => format!(
-            "inside routine {} {}'s range, not in its blocks",
+            "inside routine {} {}'s range, not in its blocks: needs review",
             fmt_addr(r.address),
             r.name
         ),
@@ -501,14 +520,19 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
     out.push('\n');
 
     // Hidden code.
-    out.push_str(&format!("hidden code: {} regions\n", s.hidden.len()));
-    for h in s.hidden.iter().take(SECTION_LINES) {
+    let outside_routines: Vec<&HiddenRegion> =
+        s.hidden.iter().filter(|h| h.inside.is_none()).collect();
+    out.push_str(&format!(
+        "hidden code: {} regions\n",
+        outside_routines.len()
+    ));
+    for h in outside_routines.iter().take(SECTION_LINES) {
         out.push_str(&format!("  {}\n", hidden_line(h)));
     }
-    if s.hidden.len() > SECTION_LINES {
+    if outside_routines.len() > SECTION_LINES {
         out.push_str(&format!(
             "  … {} more (kb show hidden)\n",
-            s.hidden.len() - SECTION_LINES
+            outside_routines.len() - SECTION_LINES
         ));
     }
     if !s.outside_image.is_empty() {
@@ -518,11 +542,12 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
         ));
     }
     out.push_str(&format!(
-        "conflicts and review items: {}  (executed inside data {}, overlaps {}, entered mid-block {})\n",
+        "conflicts and review items: {}  (executed inside data {}, overlaps {}, entered mid-block {}, hidden inside routines {})\n",
         c.review_total(),
         c.review_in_data,
         c.review_overlaps,
-        c.review_mid_block
+        c.review_mid_block,
+        c.review_hidden_inside
     ));
     let unresolved: Vec<&RunSummary> = s.runs.iter().filter(|r| !r.resolved()).collect();
     if unresolved.is_empty() {
@@ -654,12 +679,13 @@ pub fn report_json(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
             "player_facing": true,
             "items": pf_items,
         },
-        "hidden_regions": s.hidden.iter().map(hidden_json).collect::<Vec<_>>(),
+        "hidden_regions": s.hidden.iter().filter(|h| h.inside.is_none()).map(hidden_json).collect::<Vec<_>>(),
         "review": {
             "total": c.review_total(),
             "executed_in_data": expandable(c.review_in_data, "executed-in-data"),
             "overlaps": expandable(c.review_overlaps, "overlaps"),
             "mid_block": expandable(c.review_mid_block, "mid-block"),
+            "hidden_inside_routines": expandable(c.review_hidden_inside, "hidden"),
         },
         "unresolved_runs": s.runs.iter().filter(|r| !r.resolved()).map(|r| json!({"id": r.id, "reason": r.unresolved})).collect::<Vec<_>>(),
         "change": change_since(s, prev),
@@ -747,6 +773,7 @@ pub fn expand(s: &Snapshot, key: &str, opts: &ExpandOptions) -> Result<Value, St
                                 "end": fmt_addr(b.end),
                                 "topics": r.topics,
                                 "player_facing": r.player_facing,
+                                "truncated_runs": b.truncated_runs,
                             })
                         })
                 })
@@ -910,14 +937,16 @@ pub fn expand_text(snap: &Snapshot, key: &str, opts: &ExpandOptions) -> Result<S
                 },
                 first_text(&it["first"])
             ),
-            "blocks.static-only" => format!(
-                "{}-{} in {} {}{}",
-                s(it, "start"),
-                s(it, "end"),
-                s(it, "function"),
-                s(it, "name"),
-                tags(&it["topics"])
-            ),
+            "blocks.static-only" => {
+                format!(
+                    "{}-{} in {} {}{}",
+                    s(it, "start"),
+                    s(it, "end"),
+                    s(it, "function"),
+                    s(it, "name"),
+                    tags(&it["topics"])
+                ) + &truncated_note(&it["truncated_runs"])
+            }
             "hidden" => {
                 let from: Vec<String> = it["entered_from"]
                     .as_array()
@@ -991,13 +1020,13 @@ pub fn expand_text(snap: &Snapshot, key: &str, opts: &ExpandOptions) -> Result<S
 }
 
 /// The code-seeds file for the hidden regions, or `None` when there are none.
+/// Regions inside an existing routine's range are skipped: the decompiler
+/// does not force those, so they are review items instead.
 pub fn seeds(snap: &Snapshot) -> Option<Value> {
-    if snap.hidden.is_empty() {
-        return None;
-    }
     let seeds: Vec<Value> = snap
         .hidden
         .iter()
+        .filter(|h| h.inside.is_none())
         .map(|h| {
             let mut reason = format!("executed in run {} frame {}", h.first.run, h.first.frame);
             if let Some(e) = h.entered_from.first() {
@@ -1006,6 +1035,9 @@ pub fn seeds(snap: &Snapshot) -> Option<Value> {
             json!({"address": fmt_addr(h.entry), "reason": reason})
         })
         .collect();
+    if seeds.is_empty() {
+        return None;
+    }
     Some(json!({"format": 1, "kind": "code-seeds", "seeds": seeds}))
 }
 

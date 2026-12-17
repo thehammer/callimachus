@@ -87,3 +87,48 @@ impl CodeFunction {
         self.ranges.iter().any(|&(a, b)| a <= pc && pc <= b)
     }
 }
+
+impl CodeMap {
+    /// Refuse input that would make the join wrap or panic: a block or fill
+    /// run that ends before it starts, or a table whose extent overflows.
+    pub fn validate(&self) -> Result<(), String> {
+        for b in self.blocks.iter().flatten() {
+            if b.end < b.start {
+                return Err(format!(
+                    "block {:#x}-{:#x} ends before it starts",
+                    b.start, b.end
+                ));
+            }
+        }
+        for f in &self.fill {
+            if f.end < f.start {
+                return Err(format!(
+                    "fill run {:#x}-{:#x} ends before it starts",
+                    f.start, f.end
+                ));
+            }
+        }
+        for t in &self.tables {
+            if let (Some(w), Some(n)) = (t.width, t.count)
+                && extent(t.address, w, n).is_none()
+            {
+                return Err(format!(
+                    "table {} at {:#x}: {w} bytes x {n} entries overflows the address space",
+                    t.name, t.address
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Inclusive last byte of `count` entries of `width` bytes at `start`.
+/// `Ok(None)`-style: the outer `None` means arithmetic overflow, the inner
+/// `None` means an empty extent.
+pub fn extent(start: u64, width: u64, count: u64) -> Option<Option<u64>> {
+    let len = width.checked_mul(count)?;
+    if len == 0 {
+        return Some(None);
+    }
+    Some(Some(start.checked_add(len - 1)?))
+}

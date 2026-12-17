@@ -88,6 +88,10 @@ pub struct Block {
     #[serde(default)]
     pub pseudo: bool,
     pub reached: bool,
+    /// For a static-only block: the resolved runs that were truncated, so
+    /// the block may be static-only only because a run was cut short.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_runs: Vec<String>,
     /// `any` and each named state → aggregate for the block's start.
     #[serde(default)]
     pub stats: BTreeMap<String, Stat>,
@@ -253,6 +257,13 @@ pub struct Snapshot {
     /// Named states, in config order.
     pub states: Vec<String>,
     pub player_facing_topics: Vec<String>,
+    /// Masked addresses of the `variable` facts as of the build, by fact id,
+    /// so inline conditions resolve against the build, not live facts.
+    #[serde(default)]
+    pub variables: BTreeMap<String, u64>,
+    /// The address mask in effect at the build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_mask: Option<u64>,
     /// Runs sorted by id.
     pub runs: Vec<RunSummary>,
     /// Routines sorted by address.
