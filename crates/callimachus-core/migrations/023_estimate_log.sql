@@ -1,4 +1,4 @@
--- Migration 022: the last cost estimate per (corpus, pass, selection).
+-- Migration 023: the last cost estimate per (corpus, pass, selection).
 --
 -- `calli index --estimate` stores what it predicted so `calli inspect runs`
 -- can show the estimate next to what the real run then used. `selection` is a

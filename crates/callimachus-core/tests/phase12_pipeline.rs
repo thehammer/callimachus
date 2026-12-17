@@ -409,6 +409,7 @@ async fn explain_component_returns_narrative_with_purpose() {
         entity_id: Some(compute_id),
         module_prefix: None,
         max_depth: Some(2),
+        topic: None,
     });
 
     match result {

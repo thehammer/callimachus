@@ -296,7 +296,7 @@ async fn an_unexecuted_block_of_a_player_facing_routine_is_listed_until_a_run_re
     assert!(!text.contains("0x001014-0x00101f"), "{text}");
     assert_eq!(
         report::diff_line(&second.snapshot, Some(prev)),
-        "changed: routines 0, blocks 1, hidden 0"
+        "changed: routines 0, blocks 1, hidden 0, claims 0"
     );
 }
 
@@ -315,7 +315,7 @@ async fn rebuilding_with_nothing_new_stores_nothing_and_changes_nothing() {
     assert!(!b.stored, "an identical rebuild is not stored again");
     assert_eq!(
         report::diff_line(&b.snapshot, b.previous.as_ref()),
-        "changed: routines 0, blocks 0, hidden 0"
+        "changed: routines 0, blocks 0, hidden 0, claims 0"
     );
 }
 

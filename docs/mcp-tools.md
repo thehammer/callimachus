@@ -370,6 +370,31 @@ A `function` entity of a corpus with a knowledge-base build (`calli kb build`, s
 
 `calli inspect entity` prints the same as a short `coverage:` section.
 
+With a knowledge-base build, every anchored fact also carries its **status** (`verified`,
+`inferred`, `contradicted`, `open`), its `observations` (evidence records: effect, perturbed,
+run, first/last frame, artifact file and sha256, named states, detail) and `perturbed_runs`,
+contradicted facts first. Claims-file claims anchored to the entity are listed in `claims`
+(same fields plus `origin` and `source`). `llm_artifacts` lists the summary, purpose and
+contract, each with `"status": "inferred"` (an LLM never verifies anything). A function adds
+`routine_status` (`status`, `role`, `llm_purpose`, `reached`, `unreached`, `reasons`). Text
+output (`calli inspect entity`) shows the status in place of the confidence tag: `(inferred)`,
+`(contradicted)`, `(open)`, `(perturbed: N runs)`; verified is unmarked.
+
+```json
+"facts": [ {"id": "routine.weapon", "kind": "routine", "summary": "Fires the weapon",
+            "confidence": "confirmed", "evidence": ["test"], "notes": null,
+            "status": "verified",
+            "observations": [ {"effect": "supports", "perturbed": false, "run": "r2",
+                               "first": 30, "last": 32, "file": "coverage.jsonl",
+                               "sha256": "…", "states": ["play"],
+                               "detail": "executed at 0x001014 in state {var.flow:4}, frames 30-32"} ]} ],
+"claims": [ {"id": "ext.lock-on", "origin": "external", "source": "instruction manual",
+             "topic": "weapons", "text": "The third weapon locks onto a surviving target",
+             "status": "open"} ],
+"llm_artifacts": [ {"kind": "purpose", "text": "Fires the current weapon", "status": "inferred"} ],
+"routine_status": {"status": "verified", "role": "routine.weapon", "reasons": []}
+```
+
 #### HTTP
 ```
 GET /corpora/:id/entity/:name
@@ -411,6 +436,28 @@ Get relationships for an entity.
     }
   ],
   "count": 12
+}
+```
+
+For a variable or table entity of a corpus with a knowledge-base build, `observed` adds its
+static readers (`reads`, `uses_table`) and writers (`writes`), each with the named states its
+routine was observed in, or `never observed running` when the routine is static-only; for a
+watched variable, its value changes per run (the number of changes and the first 20); and the
+claims about it with statuses:
+
+```json
+"observed": {
+  "build": "3f2a9c41d0e7",
+  "readers": [],
+  "writers": [ {"entity_id": "prog:0x1000", "name": "weapon", "address": "0x001000",
+                "edge": "writes", "status": "observed", "role_status": "verified",
+                "states": [ {"state": "any", "runs": 2, "frames": 40, "first": {"run": "r1", "frame": 100}},
+                            {"state": "play", "runs": 1, "frames": 3, "first": {"run": "r1", "frame": 100}} ]},
+               {"entity_id": "prog:0x2000", "name": "helper", "address": "0x002000",
+                "edge": "writes", "status": "never observed running", "states": []} ],
+  "value_changes": [ {"run": "r1", "changes": 2,
+                      "first": [ {"frame": 100, "old": 0, "new": 4, "states": ["play"]} ]} ],
+  "claims": [ {"id": "var.flow", "status": "inferred", "text": "Game flow", "observations": []} ]
 }
 ```
 
@@ -589,13 +636,21 @@ Assemble a **diegesis** — a multi-paragraph narrative explaining a component �
   "corpus_id": "my-project",
   "entity_id": "entity-uuid",      // seed entity (use this OR module_prefix)
   "module_prefix": "IndexPipeline", // name prefix to seed the BFS (use this OR entity_id)
-  "max_depth": 3                    // BFS depth limit, default 3
+  "max_depth": 3,                   // BFS depth limit, default 3 (0 for a topic)
+  "topic": "weapons"                // optional: explain the routines of a knowledge-base topic
 }
 ```
 
 #### Output (`data` field)
 
-A `DiegesisParagraph` for each BFS node — entity name, purpose statement, summary, and block-level descriptions — assembled into a prose narrative.
+A `DiegesisParagraph` for each BFS node — entity name, purpose statement, summary, and block-level descriptions — assembled into a prose narrative. Purposes and summaries are LLM artifacts and are tagged `(inferred)` in the narrative.
+
+With a knowledge-base build, `kb` adds, for the component's routines (or a topic's routines):
+each routine's role claim and status, its observed states, the variables it reads and writes
+with their writers and where those were observed, the claims about the routines with statuses
+and evidence (contradicted first), and `not_captured`: "sound requests and timing are not
+captured in this phase". The narrative ends with a `## Knowledge base` section saying the same.
+A `module_prefix` that names no entity but a knowledge-base topic is treated as that topic.
 
 #### HTTP
 ```
@@ -911,7 +966,7 @@ calli scholion apply <corpus_id> rename <entity_id> <new_name>
 
 ## Knowledge-base tools
 
-Both read the latest snapshot stored by `calli kb build` (cached by its input digest). A
+They read the latest snapshot stored by `calli kb build` (cached by its input digest). A
 corpus without a build returns error code `no_build`. See `knowledge-base.md`.
 
 ### `coverage`
@@ -926,10 +981,30 @@ The coverage report as JSON, or one expansion.
 
 All but `corpus_id` are optional. Without `expand` the output is the report JSON (the same
 content as `calli kb report --json`); each count is `{"count": N, "expand": "<key>"}`.
-Expansion keys: `routines.reached`, `routines.static-only`, `routines.without-c`,
-`blocks.static-only` (with `player_facing`), `hidden`, `outside-image`, `mid-block`,
-`overlaps`, `executed-in-data`, `bytes.<class>` (`code`, `data-table`, `asset`, `fill`,
-`unreached`, `unclassified`; ranges largest first), `runs`, `runs.unresolved`, `runs.poked`.
+Expansion keys: `claims`, `claims.verified`, `claims.inferred`, `claims.contradicted`,
+`claims.open`, `claims.changed` (since the previous build), `claims.external`,
+`claims.perturbed`, `review`, `routines.reached`, `routines.static-only`,
+`routines.unreached`, `routines.without-c`, `blocks.static-only` (with `player_facing`),
+`blocks.needs-reason`, `hidden`, `outside-image`, `mid-block`, `overlaps`,
+`executed-in-data`, `bytes.<class>` (`code`, `data-table`, `asset`, `fill`, `unreached`,
+`unclassified`; ranges largest first), `runs`, `runs.unresolved`, `runs.poked`. Run paths are
+as registered (relative to the corpus's `evidence_root` when under it).
+
+The report JSON carries `claims` (counts with expansion keys), `llm_artifacts`
+(`{"count": N, "status": "inferred"}`), `contradicted_claims` and `external_mechanics` (claims
+with status and evidence), `player_facing_static_only.needs_reason` / `.reason_given`, and
+`review_items`. Each claim item is:
+
+```json
+{"id": "survey.bomb-routine", "origin": "survey", "file": "survey.json", "topic": "weapons",
+ "text": "Routine 0x002158 runs only with button b held", "anchors": ["prog:0x2158"],
+ "check": {"executes_only_when": {"at": ["0x002158"], "when": {"var": "input", "held": "b"}}},
+ "check_auto": false, "variables": ["input"], "base": "inferred", "status": "contradicted",
+ "observations": [ {"effect": "contradicts", "perturbed": false, "run": "r1", "first": 1200, "last": 1300,
+                "file": "coverage.jsonl", "sha256": "…", "states": ["play"],
+                "detail": "executed at 0x002158 in state {input:0}, frames 1200-1300"} ],
+ "supporting_runs": 0, "supporting_states": [], "perturbed_runs": [], "not_evaluable": []}
+```
 
 #### Output of an expansion (`data` field)
 ```json
@@ -970,6 +1045,51 @@ it are returned, and `not_observed` lists the ones among them never seen in the 
 ```
 
 `frames` of a routine is the largest frame count of any of its blocks in the state.
+
+`claimed_not_observed` lists claims "claimed to run here, not observed": their check is
+`executes` with a `when` that is exactly `{"state": NAME}` for the requested state (or that
+state's condition as written in the config), and they are not verified.
+
+```json
+"claimed_not_observed": [ {"id": "ext.respawn-shield", "text": "…", "status": "inferred",
+                           "check": {"executes": {"at": ["0x003000"], "when": {"state": "respawn-pre-roll"}}},
+                           "anchors": [], "observations": []} ]
+```
+
+---
+
+### `fact`
+
+One fact or claim (by id, or by an address its fact or `about` names) from the latest build,
+with its status, base status, check and evidence — the **generator contract**.
+
+#### Input
+```json
+{ "corpus_id": "prog", "fact": "routine.weapon", "require_status": "verified" }
+```
+
+#### Output (`data` field)
+
+The claim item as in `coverage` above, plus `build`. With `require_status` and a different
+status: `{"refused": {"fact": "routine.weapon", "status": "inferred"}}`. CLI equivalent:
+`calli kb fact <corpus> <id | address> [--require verified] [--json]` (prints
+`refused: <id> is <status>` and exits 3).
+
+A status the facts or run folders have moved past is **`stale`** (the fact was edited,
+retracted or added after the build, or an evidence run no longer resolves). It is refused
+under any `require_status`: `{"refused": {"fact": id, "status": "stale", "reason": "<id> is
+stale: <why>; stale build: rebuild"}}`. Without `require_status` the value has
+`"status": "stale"`, `build_status` (the recorded status) and `stale` (the reason).
+
+---
+
+### `list_facts`
+
+The current facts with their anchors and, with a knowledge-base build, each fact's `status` and
+`observations`. Filters: `kind`, `topic`. With `require_status`, each fact whose status differs
+is returned as `{"refused": {"fact": id, "status": s}}` instead of its value (`s` is `stale`,
+with a `reason`, when the build no longer matches the fact; listed facts then carry `status:
+"stale"` and `stale`); without a build that is a `no_build` error.
 
 ---
 
@@ -1203,5 +1323,6 @@ Note: `collection_id` is taken from the `:id` path parameter and need not be in 
 | — | `list_facts` | corpus | MCP-only | No |
 | — | `coverage` | corpus | MCP-only | No |
 | — | `code_by_state` | corpus | MCP-only | No |
+| — | `fact` | corpus | MCP-only | No |
 
 All query-time responses are assembled from pre-indexed artifacts. No tool calls an LLM at query time.

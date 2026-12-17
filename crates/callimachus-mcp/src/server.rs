@@ -333,8 +333,8 @@ mod tests {
         let resp = server.handle("tools/list", Value::Null, json!(1)).await;
         let tools = resp["result"]["tools"].as_array().unwrap();
         // 23 original + 2 taxonomy tools + 2 scholia tools (list_scholia, apply_scholion)
-        // + list_facts + coverage + code_by_state
-        assert_eq!(tools.len(), 30);
+        // + list_facts + coverage + code_by_state + fact
+        assert_eq!(tools.len(), 31);
     }
 
     #[tokio::test]

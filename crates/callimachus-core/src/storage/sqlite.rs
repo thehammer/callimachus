@@ -1258,6 +1258,27 @@ impl StorageBackend for SqliteBackend {
         kb_store::snapshot_head(&db!(self), corpus_id)
     }
 
+    fn kb_run_cache_get(
+        &self,
+        corpus_id: &str,
+        run_id: &str,
+    ) -> Result<Option<kb_store::KbRunCacheRow>> {
+        kb_store::run_cache_get(&db!(self), corpus_id, run_id)
+    }
+
+    fn kb_run_cache_put(
+        &self,
+        corpus_id: &str,
+        run_id: &str,
+        row: &kb_store::KbRunCacheRow,
+    ) -> Result<()> {
+        kb_store::run_cache_put(&db!(self), corpus_id, run_id, row)
+    }
+
+    fn kb_run_cache_retain(&self, corpus_id: &str, keep: &[String]) -> Result<usize> {
+        kb_store::run_cache_retain(&db!(self), corpus_id, keep)
+    }
+
     // ── Backfill history writes ───────────────────────────────────────────────
 
     fn chunk_history_insert(

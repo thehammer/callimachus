@@ -25,6 +25,17 @@ pub struct KbConfig {
     pub states: Vec<NamedState>,
     /// Fact address spaces that lie in the program image (default `["rom"]`).
     pub program_spaces: Vec<String>,
+    /// Claims files, relative to the config file.
+    pub claims: Vec<String>,
+    /// The reasons file, relative to the config file.
+    pub reasons: Option<String>,
+}
+
+impl KbConfig {
+    /// The named state called `name`.
+    pub fn state(&self, name: &str) -> Option<&NamedState> {
+        self.states.iter().find(|s| s.name == name)
+    }
 }
 
 /// A validation error: config file, JSON path and reason.
@@ -90,6 +101,12 @@ impl KbConfig {
             }
         };
         let player_facing_topics = strings("player_facing_topics")?;
+        let claims = strings("claims")?;
+        let reasons = match obj.get("reasons") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => return Err(fail("$.reasons", "expected a file name".into())),
+        };
         let mut program_spaces = strings("program_spaces")?;
         if !obj.contains_key("program_spaces") {
             program_spaces = vec!["rom".to_string()];
@@ -125,6 +142,12 @@ impl KbConfig {
                         .ok_or_else(|| fail(&when_at, "missing condition".into()))?;
                     let when = Condition::parse_at(source, &when_at)
                         .map_err(|e| fail(&e.path, e.reason))?;
+                    if !when.state_names().is_empty() {
+                        return Err(fail(
+                            &when_at,
+                            "a named state cannot refer to another named state".into(),
+                        ));
+                    }
                     for (var, path) in when.variable_paths() {
                         if var != INPUT_VAR && !is_variable(&var) {
                             let path = format!("{when_at}{}", &path[1..]);
@@ -144,6 +167,8 @@ impl KbConfig {
             player_facing_topics,
             states,
             program_spaces,
+            claims,
+            reasons,
         })
     }
 }

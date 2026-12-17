@@ -34,7 +34,8 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/019_chunk_language.sql")),
         M::up(include_str!("../../migrations/020_grounding_hash.sql")),
         M::up(include_str!("../../migrations/021_knowledge_base.sql")),
-        M::up(include_str!("../../migrations/022_estimate_log.sql")),
+        M::up(include_str!("../../migrations/022_kb_run_cache.sql")),
+        M::up(include_str!("../../migrations/023_estimate_log.sql")),
     ])
 }
 
@@ -105,6 +106,17 @@ mod tests {
         migrations().to_latest(&mut conn).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM kb_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn schema_21_store_upgrades_through_022() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 21).unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_run_cache", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
     }

@@ -33,3 +33,16 @@ pub struct CodeByStateInput {
     #[serde(default)]
     pub limit: Option<u32>,
 }
+
+// ── fact ─────────────────────────────────────────────────────────────────────
+
+/// `fact`: one fact or claim with its status and evidence (generator contract).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactQueryInput {
+    pub corpus_id: String,
+    /// A fact or claim id, or an address.
+    pub fact: String,
+    /// When set and the status differs: `{"refused": {"fact", "status"}}`.
+    #[serde(default)]
+    pub require_status: Option<String>,
+}

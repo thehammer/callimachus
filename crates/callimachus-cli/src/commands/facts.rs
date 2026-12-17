@@ -220,15 +220,15 @@ pub(crate) fn confidence_tag(confidence: &str) -> String {
     }
 }
 
-/// One line for a fact anchored on an entity.
+/// One line for a fact anchored on an entity. With a knowledge-base build
+/// the status replaces the confidence tag (`(inferred)`, `(contradicted)`,
+/// `(open)`, `(perturbed: N runs)`; verified is unmarked).
 pub(crate) fn fact_line(f: &callimachus_core::query::types::EntityFact) -> String {
-    format!(
-        "fact: {} [{}]{}  {}",
-        f.id,
-        f.kind,
-        confidence_tag(&f.confidence),
-        f.summary
-    )
+    let tag = match f.status {
+        Some(status) => callimachus_core::kb::report::status_marker(status, f.perturbed_runs.len()),
+        None => confidence_tag(&f.confidence),
+    };
+    format!("fact: {} [{}]{tag}  {}", f.id, f.kind, f.summary)
 }
 
 #[cfg(test)]
@@ -244,6 +244,9 @@ mod tests {
             confidence: confidence.into(),
             evidence: vec![],
             notes: None,
+            status: None,
+            observations: vec![],
+            perturbed_runs: vec![],
         }
     }
 

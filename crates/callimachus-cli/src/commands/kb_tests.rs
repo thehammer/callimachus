@@ -346,7 +346,7 @@ fn a_second_build_reports_what_changed_since_the_first() {
     runs_add(&f.db, CORP, &[f.run(&reaches_last())]).unwrap();
     let out = build_cmd(&f.db, CORP, &f.config()).unwrap();
     assert!(
-        out.contains("changed: routines 0, blocks 1, hidden 0"),
+        out.contains("changed: routines 0, blocks 1, hidden 0, claims 0"),
         "{out}"
     );
 }
@@ -359,7 +359,7 @@ fn an_identical_rebuild_says_nothing_was_stored() {
     let out = build_cmd(&f.db, CORP, &f.config()).unwrap();
     assert!(out.contains("nothing stored"), "{out}");
     assert!(
-        out.contains("changed: routines 0, blocks 0, hidden 0"),
+        out.contains("changed: routines 0, blocks 0, hidden 0, claims 0"),
         "{out}"
     );
 }
@@ -510,4 +510,558 @@ fn seeds_need_a_build() {
     let out = f.scratch.path().join("seeds.json");
     assert!(seeds_cmd(&f.db, CORP, &out).is_err());
     assert!(!out.exists());
+}
+
+// ── claims: `kb fact`, entity markers and the MCP surface ────────────────────
+//
+// An indexed corpus (so routines and variables are entities) with facts, a
+// claims file next to the config and one run. `routine.weapon` is verified
+// by a check; `var.flow` is confirmed in the facts but has no check, so it is
+// inferred.
+
+mod claims {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use callimachus_adapter_binexport::{BinExportAdapter, merge_platform_config};
+    use callimachus_core::QueryService;
+    use callimachus_core::corrections::CorrectionsEngine;
+    use callimachus_core::corrections::fact_import::import;
+    use callimachus_core::indexing::{IndexOptions, IndexPipeline};
+    use callimachus_core::query::EntityInput;
+    use callimachus_core::storage::{SqliteBackend, StorageBackend};
+    use callimachus_core::types::{Corpus, EntityPurpose, Pass, ToolResult};
+    use callimachus_llm::DryRunProvider;
+    use serde_json::{Value, json};
+
+    use super::kb_runs::RunSpec;
+    use super::{CART, CORP, write};
+    use crate::commands::inspect::entity_text;
+    use crate::commands::kb::{build_cmd, fact_cmd, runs_add};
+
+    fn write_bundle(root: &Path) {
+        write(
+            root,
+            "manifest.json",
+            &json!({
+                "format": 1, "kind": "binary-export",
+                "platform": {"id": "toy16", "profile_sha256": "abc123", "cpu": "toycpu", "address_bits": 24},
+                "cartridge": {"sha256": CART, "size": 8192},
+                "tools": {"decompiler": "d", "exporter": "e"}, "rounds": 1,
+                "counts": {"functions": 2, "decompile_failed": 1, "ram": 1}
+            })
+            .to_string(),
+        );
+        write(
+            root,
+            "functions.jsonl",
+            &[
+                json!({"address":"0x001000","name":"weapon","size":32,"c":"c/00001000.c","asm":"asm/00001000.s",
+                       "decompile_ok":true,"discovered_by":["analysis"],"ranges":[["0x001000","0x00101f"]]}),
+                json!({"address":"0x002000","name":"helper","size":16,"c":null,"asm":"asm/00002000.s",
+                       "decompile_ok":false,"discovered_by":["vector"]}),
+            ]
+            .iter()
+            .map(|r| format!("{r}\n"))
+            .collect::<String>(),
+        );
+        write(
+            root,
+            "c/00001000.c",
+            "void weapon(void)\n{\n  RAM_ff0010 = 1;\n  return;\n}\n",
+        );
+        write(
+            root,
+            "asm/00001000.s",
+            "001000\t4e71\tnop\n001002\t4e75\trts\n",
+        );
+        write(root, "asm/00002000.s", "002000\t4e75\trts\n");
+        write(
+            root,
+            "ram.jsonl",
+            &json!({"address":"0xff0010","name":"RAM_ff0010","readers":[],"writers":["0x001000"]})
+                .to_string(),
+        );
+        write(
+            root,
+            "blocks.jsonl",
+            &[
+                ("0x001000", "0x001000", "0x001008", "0x001009"),
+                ("0x001000", "0x00100a", "0x001012", "0x001013"),
+                ("0x001000", "0x001014", "0x00101c", "0x00101f"),
+                ("0x002000", "0x002000", "0x00200e", "0x00200f"),
+            ]
+            .iter()
+            .map(|(f, s, l, e)| {
+                format!(
+                    "{}\n",
+                    json!({"function":f,"start":s,"last":l,"end":e,"instructions":3,"succ":[],"indirect":false})
+                )
+            })
+            .collect::<String>(),
+        );
+    }
+
+    struct Indexed {
+        _bundle: tempfile::TempDir,
+        scratch: tempfile::TempDir,
+        db: Arc<SqliteBackend>,
+    }
+
+    impl Indexed {
+        fn config(&self) -> PathBuf {
+            self.scratch.path().join("kb").join("kb.json")
+        }
+
+        fn query(&self) -> QueryService {
+            let engine = CorrectionsEngine::load(self.db.as_ref(), CORP).unwrap();
+            QueryService::with_corrections(self.db.clone(), engine)
+        }
+
+        fn entity_text(&self, name: &str) -> String {
+            match self.query().entity(EntityInput {
+                corpus_id: CORP.into(),
+                name_or_id: name.into(),
+                kind: None,
+            }) {
+                ToolResult::Ok(s) => entity_text(&s.data),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn fact(&self, fact: &str, require: Option<&str>, json: bool) -> (String, i32) {
+            fact_cmd(self.db.as_ref(), CORP, fact, require, json)
+                .unwrap_or_else(|e| panic!("{e:#}"))
+        }
+    }
+
+    /// R1 runs the weapon's first two blocks in play (flow 4).
+    fn r1() -> RunSpec {
+        RunSpec::new("r1", CART)
+            .watching("flow", Some(0xff_0010), true)
+            .state(0, json!({"flow": 4}))
+            .executes_in(0, &[0x1000, 0x100a], 100)
+    }
+
+    /// Index, import facts, write `kb/kb.json` and `kb/claims.json`, register
+    /// the runs, seed an LLM purpose for `helper`, build.
+    async fn indexed(claims: Value, runs: &[RunSpec]) -> Indexed {
+        let bundle = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        write_bundle(bundle.path());
+        let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+        db.corpus_insert(&Corpus::new(
+            CORP.into(),
+            "Toy".into(),
+            "binary-export".into(),
+            bundle.path().to_str().unwrap().into(),
+        ))
+        .unwrap();
+        let mut cfg = json!({});
+        merge_platform_config(&mut cfg, bundle.path()).unwrap();
+        db.corpus_set_config(CORP, &cfg).unwrap();
+        IndexPipeline {
+            db: db.clone(),
+            adapter: Arc::new(BinExportAdapter::new()),
+            llm: Arc::new(DryRunProvider::new()),
+            embedder: None,
+        }
+        .run(
+            &db.corpus_require(CORP).unwrap(),
+            IndexOptions {
+                passes: vec![Pass::Chunk, Pass::Structure],
+                ..IndexOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let facts = scratch.path().join("facts.json");
+        std::fs::write(
+            &facts,
+            json!({"format": 1, "facts": [
+                {"id": "routine.weapon", "kind": "routine", "topic": "weapons", "summary": "Fires the weapon",
+                 "data": {"space": "rom", "address": "0x001000", "role": "fires"},
+                 "confidence": "confirmed", "evidence": ["test"]},
+                {"id": "var.flow", "kind": "variable", "topic": "flow", "summary": "Game flow",
+                 "data": {"space": "wram", "address": "0xff0010", "size": 1},
+                 "confidence": "confirmed", "evidence": ["test"]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        import(db.as_ref(), CORP, &[facts], false).unwrap();
+
+        let fx = Indexed {
+            _bundle: bundle,
+            scratch,
+            db,
+        };
+        let kb = fx.scratch.path().join("kb");
+        std::fs::create_dir_all(&kb).unwrap();
+        std::fs::write(kb.join("claims.json"), claims.to_string()).unwrap();
+        std::fs::write(
+            fx.config(),
+            json!({"format": 1, "player_facing_topics": ["weapons"],
+                   "states": [{"name": "play", "when": {"var": "var.flow", "eq": 4}}],
+                   "claims": ["claims.json"]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let helper = match fx.query().entity(EntityInput {
+            corpus_id: CORP.into(),
+            name_or_id: "helper".into(),
+            kind: None,
+        }) {
+            ToolResult::Ok(s) => s.data.entity.id.clone(),
+            other => panic!("{other:?}"),
+        };
+        fx.db
+            .purpose_upsert(&EntityPurpose {
+                entity_id: helper,
+                corpus_id: CORP.into(),
+                purpose: "Resets the frame counter".into(),
+                model: "toy-model".into(),
+                model_tier: "unknown".into(),
+                generated_at: "2026-01-01T00:00:00Z".into(),
+                provenance: None,
+                grounding_hash: None,
+            })
+            .unwrap();
+
+        for spec in runs {
+            let dir = spec.write(&fx.scratch.path().join("runs"));
+            runs_add(fx.db.as_ref(), CORP, &[dir]).unwrap();
+        }
+        build_cmd(fx.db.as_ref(), CORP, &fx.config()).unwrap_or_else(|e| panic!("{e:#}"));
+        fx
+    }
+
+    fn weapon_verified() -> Value {
+        json!({"format": 1, "checks": [
+            {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000"]}}}
+        ]})
+    }
+
+    // ── kb fact ──────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn kb_fact_require_verified_refuses_another_status_with_exit_code_3() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let (text, code) = fx.fact("var.flow", Some("verified"), false);
+        assert_eq!(text, "refused: var.flow is inferred\n");
+        assert_eq!(code, 3);
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_verified_prints_a_verified_fact_with_exit_code_0() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("routine.weapon"), "{text}");
+        assert!(text.contains("verified"), "{text}");
+        assert!(text.contains("r1"), "names the run behind it: {text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_without_require_prints_any_status() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let (text, code) = fx.fact("var.flow", None, false);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("var.flow") && text.contains("inferred"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_fact_accepts_an_address() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let (text, code) = fx.fact("0x001000", None, false);
+        assert_eq!(code, 0);
+        assert!(text.contains("routine.weapon"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_json_carries_the_status_and_observations() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let (text, code) = fx.fact("routine.weapon", None, true);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v["status"], "verified", "{v}");
+        let obs = v["observations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(obs[0]["run"], "r1");
+        assert_eq!(obs[0]["file"], "coverage.jsonl");
+
+        let (text, code) = fx.fact("var.flow", Some("verified"), true);
+        assert_eq!(code, 3);
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(
+            v,
+            json!({"refused": {"fact": "var.flow", "status": "inferred"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_fact_for_an_unknown_id_is_an_error() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        match fact_cmd(fx.db.as_ref(), CORP, "var.ghost", None, false) {
+            Err(_) => {}
+            Ok((text, code)) => assert_ne!(code, 0, "{text}"),
+        }
+    }
+
+    // ── entity text markers ──────────────────────────────────────────────────
+
+    fn fact_line<'a>(text: &'a str, id: &str) -> &'a str {
+        text.lines()
+            .find(|l| l.contains(&format!("fact: {id} ")))
+            .unwrap_or_else(|| panic!("no fact line for {id}:\n{text}"))
+    }
+
+    #[tokio::test]
+    async fn after_a_build_a_confirmed_fact_without_observation_is_marked_inferred() {
+        let fx = indexed(json!({"format": 1}), &[r1()]).await;
+        let text = fx.entity_text("weapon");
+        let line = fact_line(&text, "routine.weapon");
+        assert!(line.contains("(inferred)"), "{text}");
+        assert!(
+            !line.contains("(confirmed)"),
+            "the status replaces the label: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verified_fact_is_unmarked_and_a_contradicted_one_is_marked() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let line = fact_line(&fx.entity_text("weapon"), "routine.weapon").to_string();
+        for tag in ["(inferred)", "(contradicted)", "(open)", "(perturbed"] {
+            assert!(!line.contains(tag), "verified is unmarked: {line}");
+        }
+
+        let fx = indexed(
+            json!({"format": 1, "checks": [
+                {"fact": "routine.weapon",
+                 "check": {"executes_only_when": {"at": ["0x001000"], "when": {"var": "var.flow", "eq": 2}}}}
+            ]}),
+            &[r1()],
+        )
+        .await;
+        let text = fx.entity_text("weapon");
+        assert!(
+            fact_line(&text, "routine.weapon").contains("(contradicted)"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fact_seen_only_in_perturbed_runs_says_how_many() {
+        let fx = indexed(
+            json!({"format": 1, "checks": [
+                {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000"]}},
+                 "depends_on": ["var.flow"]}
+            ]}),
+            // `poked` writes 0xff0010, the flow variable.
+            &[r1().poked()],
+        )
+        .await;
+        let text = fx.entity_text("weapon");
+        let line = fact_line(&text, "routine.weapon");
+        assert!(line.contains("(perturbed: 1 run"), "{text}");
+        assert!(line.contains("(inferred)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn llm_purposes_are_tagged_inferred_in_entity_text() {
+        let fx = indexed(json!({"format": 1}), &[r1()]).await;
+        let text = fx.entity_text("helper");
+        let line = text
+            .lines()
+            .find(|l| l.contains("Resets the frame counter"))
+            .unwrap_or_else(|| panic!("the purpose is shown:\n{text}"));
+        assert!(line.contains("(inferred)"), "{text}");
+    }
+
+    // ── MCP ──────────────────────────────────────────────────────────────────
+
+    async fn call(fx: &Indexed, tool: &str, args: Value) -> Value {
+        let backend: Arc<dyn StorageBackend> = fx.db.clone();
+        let out = callimachus_mcp::dispatch::dispatch(&fx.query(), &backend, tool, args).await;
+        assert_eq!(out["ok"], true, "{tool}: {out}");
+        out["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn mcp_list_facts_with_require_status_refuses_item_by_item() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let data = call(
+            &fx,
+            "list_facts",
+            json!({"corpus_id": CORP, "require_status": "verified"}),
+        )
+        .await;
+        let items = data["facts"].as_array().unwrap_or_else(|| panic!("{data}"));
+        let weapon = items
+            .iter()
+            .find(|f| f["id"] == "routine.weapon")
+            .unwrap_or_else(|| panic!("{data}"));
+        assert_eq!(weapon["status"], "verified");
+        assert!(!weapon["observations"].as_array().unwrap().is_empty());
+        assert!(
+            items
+                .iter()
+                .any(|f| f["refused"] == json!({"fact": "var.flow", "status": "inferred"})),
+            "{data}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_list_facts_without_require_status_gives_every_fact_its_status() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let data = call(&fx, "list_facts", json!({"corpus_id": CORP})).await;
+        let items = data["facts"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|f| f["status"].is_string()), "{data}");
+    }
+
+    #[tokio::test]
+    async fn mcp_fact_tool_answers_and_refuses() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let ok = call(
+            &fx,
+            "fact",
+            json!({"corpus_id": CORP, "fact": "routine.weapon", "require_status": "verified"}),
+        )
+        .await;
+        assert_eq!(ok["status"], "verified", "{ok}");
+        let refused = call(
+            &fx,
+            "fact",
+            json!({"corpus_id": CORP, "fact": "var.flow", "require_status": "verified"}),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            json!({"refused": {"fact": "var.flow", "status": "inferred"}})
+        );
+        assert!(
+            callimachus_mcp::tools::tools_list_json()
+                .iter()
+                .any(|t| t["name"] == "fact"),
+            "the fact tool is listed"
+        );
+    }
+    // ── stale builds ─────────────────────────────────────────────────────────
+
+    /// Re-import the facts with `routine.weapon` edited (or retracted).
+    fn change_weapon(fx: &Indexed, retract: bool) {
+        let mut facts = vec![
+            json!({"id": "var.flow", "kind": "variable", "topic": "flow",
+            "summary": "Game flow",
+            "data": {"space": "wram", "address": "0xff0010", "size": 1},
+            "confidence": "confirmed", "evidence": ["test"]}),
+        ];
+        if !retract {
+            facts.push(
+                json!({"id": "routine.weapon", "kind": "routine", "topic": "weapons",
+                "summary": "Fires the weapon, twice",
+                "data": {"space": "rom", "address": "0x001000", "role": "fires"},
+                "confidence": "confirmed", "evidence": ["test"]}),
+            );
+        }
+        let p = fx.scratch.path().join("facts2.json");
+        std::fs::write(&p, json!({"format": 1, "facts": facts}).to_string()).unwrap();
+        import(fx.db.as_ref(), CORP, &[p], true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_refuses_a_fact_edited_after_the_build_with_exit_code_3() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(
+            text.starts_with("refused: routine.weapon is stale: "),
+            "{text}"
+        );
+        assert!(text.ends_with("; stale build: rebuild\n"), "{text}");
+
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), true);
+        assert_eq!(code, 3);
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v["refused"]["status"], "stale", "{v}");
+        assert!(
+            v["refused"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("stale build: rebuild")),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_fact_without_require_shows_a_stale_fact_as_stale_with_its_build_status() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        let (text, code) = fx.fact("routine.weapon", None, true);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v["status"], "stale", "{v}");
+        assert_eq!(v["build_status"], "verified", "{v}");
+        assert!(v["stale"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+        let (text, _) = fx.fact("routine.weapon", None, false);
+        assert!(text.contains("stale build: rebuild"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_refuses_a_fact_retracted_after_the_build() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, true);
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(
+            text.contains("is stale") && text.contains("retracted"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_fact_refuses_a_verified_fact_whose_run_folder_was_deleted() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        std::fs::remove_dir_all(fx.scratch.path().join("runs").join("r1")).unwrap();
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(text.contains("is stale") && text.contains("r1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_passes_again_after_a_rebuild_clears_the_stale_status() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        assert_eq!(fx.fact("routine.weapon", Some("verified"), false).1, 3);
+        build_cmd(fx.db.as_ref(), CORP, &fx.config()).unwrap();
+        assert_eq!(fx.fact("routine.weapon", Some("verified"), false).1, 0);
+    }
+
+    #[tokio::test]
+    async fn mcp_list_facts_refuses_a_stale_fact_with_status_stale() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        let data = call(
+            &fx,
+            "list_facts",
+            json!({"corpus_id": CORP, "require_status": "verified"}),
+        )
+        .await;
+        let items = data["facts"].as_array().unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|f| f["refused"]["fact"] == "routine.weapon"
+                    && f["refused"]["status"] == "stale"),
+            "{data}"
+        );
+    }
 }

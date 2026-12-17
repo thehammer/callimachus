@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use callimachus_core::kb::{build, report};
+use callimachus_core::kb::{build, fresh, report};
 use callimachus_core::storage::StorageBackend;
 use clap::Subcommand;
 
@@ -47,6 +47,20 @@ pub enum KbCommand {
         json: bool,
         #[arg(long)]
         limit: Option<usize>,
+    },
+
+    /// Print one fact or claim with its status and evidence. With `--require`
+    /// and a different status, prints `refused: <id> is <status>` and exits 3.
+    Fact {
+        corpus_id: String,
+        /// A fact or claim id, or an address.
+        fact: String,
+        /// Refuse unless the status is this one (`verified`, `inferred`,
+        /// `contradicted`, `open`).
+        #[arg(long)]
+        require: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 
     /// Write the hidden-code regions as a code-seeds file for the decompiler.
@@ -104,9 +118,92 @@ pub fn run(cmd: KbCommand, db_arc: Arc<dyn StorageBackend>) -> Result<()> {
             json,
         )?,
         KbCommand::Seeds { corpus_id, out } => seeds_cmd(db, &corpus_id, &out)?,
+        KbCommand::Fact {
+            corpus_id,
+            fact,
+            require,
+            json,
+        } => {
+            let (text, code) = fact_cmd(db, &corpus_id, &fact, require.as_deref(), json)?;
+            print!("{text}");
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
     };
     print!("{text}");
     Ok(())
+}
+
+/// Exit code of `kb fact --require` when the status differs.
+pub const REFUSED_EXIT: i32 = 3;
+
+/// `kb fact`: the claim (fact or claims-file claim) with its status and
+/// evidence, from the latest build. Returns the text and the exit code.
+pub fn fact_cmd(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    fact: &str,
+    require: Option<&str>,
+    json: bool,
+) -> Result<(String, i32)> {
+    let required = match require {
+        None => None,
+        Some(r) => Some(callimachus_core::kb::Status::parse(r).with_context(|| {
+            format!("unknown status {r:?} (expected verified, inferred, contradicted or open)")
+        })?),
+    };
+    let (s, _) = latest(db, corpus_id)?;
+    let claim = callimachus_core::kb::report::find_claim(&s, fact).with_context(|| {
+        format!("no fact or claim {fact:?} in the latest knowledge-base build of {corpus_id:?}")
+    })?;
+    let stale = fresh::staleness(db, corpus_id, &s)?;
+    let (shown, reason) = stale.shown(claim);
+    if let Some(r) = required
+        && fresh::ShownStatus::from(r) != shown
+    {
+        let text = match (json, reason) {
+            (true, Some(reason)) => format!(
+                "{}\n",
+                serde_json::json!({"refused": {"fact": claim.id, "status": shown,
+                    "reason": fresh::stale_line(&claim.id, reason)}})
+            ),
+            (true, None) => format!(
+                "{}\n",
+                serde_json::json!({"refused": {"fact": claim.id, "status": shown}})
+            ),
+            (false, Some(reason)) => {
+                format!("refused: {}\n", fresh::stale_line(&claim.id, reason))
+            }
+            (false, None) => format!("refused: {} is {}\n", claim.id, shown),
+        };
+        return Ok((text, REFUSED_EXIT));
+    }
+    let text = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report::claim_json_shown(claim, &s, shown, reason))?
+        )
+    } else {
+        let mut t = report::claim_text(claim, "");
+        if let Some(reason) = reason {
+            t.push_str(&format!("  {}\n", fresh::stale_line(&claim.id, reason)));
+        }
+        t.push_str(&format!(
+            "  status {} (base {}); origin {}{}\n",
+            claim.status,
+            claim.base,
+            claim.origin,
+            claim
+                .confidence
+                .as_deref()
+                .map(|c| format!("; confidence {c}"))
+                .unwrap_or_default()
+        ));
+        t
+    };
+    Ok((text, 0))
 }
 
 /// `kb runs add`: register each folder; prints one line per run.
@@ -153,12 +250,23 @@ pub fn build_cmd(db: &dyn StorageBackend, corpus_id: &str, config: &Path) -> Res
     let bytes = std::fs::read(config).with_context(|| format!("reading {}", config.display()))?;
     let outcome = build::build(db, corpus_id, &code, &bytes, &config.display().to_string())?;
     let text = report::report_text(&outcome.snapshot, outcome.previous.as_ref(), None);
-    let mut out: String = text.lines().take(4).map(|l| format!("{l}\n")).collect();
+    let mut out: String = text.lines().take(5).map(|l| format!("{l}\n")).collect();
     out.push_str(&report::diff_line(
         &outcome.snapshot,
         outcome.previous.as_ref(),
     ));
     out.push('\n');
+    out.push_str(&format!(
+        "parsed {} run{} (others unchanged since they were last parsed)\n",
+        outcome.parsed_runs,
+        if outcome.parsed_runs == 1 { "" } else { "s" }
+    ));
+    for u in &outcome.uncached {
+        out.push_str(&format!("warning: {u}\n"));
+    }
+    for w in &outcome.snapshot.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
     if !outcome.stored {
         out.push_str("same result as the last build; nothing stored\n");
     }
@@ -265,12 +373,12 @@ pub fn show_cmd(
     opts: &report::ExpandOptions,
     json: bool,
 ) -> Result<String> {
-    let (s, _) = latest(db, corpus_id)?;
+    let (s, prev) = latest(db, corpus_id)?;
     if json {
-        let v = report::expand(&s, key, opts).map_err(anyhow::Error::msg)?;
+        let v = report::expand_with(&s, prev.as_ref(), key, opts).map_err(anyhow::Error::msg)?;
         Ok(format!("{}\n", serde_json::to_string_pretty(&v)?))
     } else {
-        report::expand_text(&s, key, opts).map_err(anyhow::Error::msg)
+        report::expand_text_with(&s, prev.as_ref(), key, opts).map_err(anyhow::Error::msg)
     }
 }
 
