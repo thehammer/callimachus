@@ -892,4 +892,22 @@ impl StorageBackend for HookedBackend {
         self.gate("kb_snapshot_head")?;
         self.inner.kb_snapshot_head(corpus_id)
     }
+    fn kb_run_cache_get(
+        &self,
+        corpus_id: &str,
+        run_id: &str,
+    ) -> Result<Option<callimachus_core::storage::kb_store::KbRunCacheRow>> {
+        self.inner.kb_run_cache_get(corpus_id, run_id)
+    }
+    fn kb_run_cache_put(
+        &self,
+        corpus_id: &str,
+        run_id: &str,
+        row: &callimachus_core::storage::kb_store::KbRunCacheRow,
+    ) -> Result<()> {
+        self.inner.kb_run_cache_put(corpus_id, run_id, row)
+    }
+    fn kb_run_cache_retain(&self, corpus_id: &str, keep: &[String]) -> Result<usize> {
+        self.inner.kb_run_cache_retain(corpus_id, keep)
+    }
 }

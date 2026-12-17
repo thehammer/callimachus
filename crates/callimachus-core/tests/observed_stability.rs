@@ -523,23 +523,25 @@ async fn a_routine_dispatched_through_a_table_says_so_and_is_re_derived_alone() 
         targets: Some(vec![Some(0x1000), Some(0x2000), None, Some(0x3000)]),
         readers: vec![0x2000],
     }];
-    // F2 jumped through the table to F1 (index 0) only.
+    // F2 jumped through the table to F3 (index 3) only. F3 is entered from
+    // nowhere else, so the index is unambiguous; F1 is also entered directly
+    // (from 0x4000), so a dispatch to it would only be a review item.
     lab.record(
         spec("r2")
-            .executes_in(1, &[0x2004], 40)
-            .edge(0x2004, 0x1000, 41),
+            .executes_in(1, &[0x2004, 0x3000], 40)
+            .edge(0x2004, 0x3000, 41),
     );
 
     assert!(
-        lab.block(F1)
-            .contains("- dispatched through table 0x009000 (indices observed: 0)"),
+        lab.block(F3)
+            .contains("- dispatched through table 0x009000 (indices observed: 3)"),
         "{}",
-        lab.block(F1)
+        lab.block(F3)
     );
-    assert!(!lab.block(F3).contains("dispatched"), "{}", lab.block(F3));
+    assert!(!lab.block(F1).contains("dispatched"), "{}", lab.block(F1));
     assert!(!lab.block(F2).contains("dispatched"), "{}", lab.block(F2));
-    assert!(Lab::changed(&before, &lab.hashes()).contains(&F1.to_string()));
-    assert!(!Lab::changed(&before, &lab.hashes()).contains(&F3.to_string()));
+    assert!(Lab::changed(&before, &lab.hashes()).contains(&F3.to_string()));
+    assert!(!Lab::changed(&before, &lab.hashes()).contains(&F1.to_string()));
 }
 
 // ── a no-op rebuild stays linear ─────────────────────────────────────────────

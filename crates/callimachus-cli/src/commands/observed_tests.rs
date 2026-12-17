@@ -232,6 +232,8 @@ fn build_says_zero_when_every_purpose_is_current() {
     f.register(&reaches_first_two());
     build_output(&f.dyn_db(), CORP, &f.config()).unwrap();
     f.set_purpose_hash(&f.observed_hash());
+    // The stored purpose changes the snapshot's LLM artifact count once.
+    build_output(&f.dyn_db(), CORP, &f.config()).unwrap();
 
     let out = build_output(&f.dyn_db(), CORP, &f.config()).unwrap();
 
@@ -314,6 +316,8 @@ fn build_gives_no_hint_when_the_snapshot_has_no_resolved_run() {
     with_hint_code.set_purpose_hash("anything");
     let plain = Fixture::new();
     plain.add_weapon();
+    // The same LLM artifact count, so only a hint line could differ.
+    plain.set_purpose_hash("anything");
 
     // No runs registered at all.
     let a = build_output(&with_hint_code.dyn_db(), CORP, &with_hint_code.config()).unwrap();

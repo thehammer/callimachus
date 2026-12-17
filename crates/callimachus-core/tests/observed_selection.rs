@@ -276,6 +276,8 @@ fn obs(targets: Vec<Option<u64>>) -> DispatchObservation {
         observed: vec![0, 3],
         highest: Some(3),
         targets,
+        ambiguous: vec![],
+        per_run: vec![],
     }
 }
 

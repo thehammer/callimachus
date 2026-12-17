@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use callimachus_core::kb::snapshot::{
-    Block, Bytes, DispatchObservation, EnteredFrom, Routine, RunSummary, Snapshot, TopicTag,
+    Block, Bytes, DispatchObservation, EnteredFrom, Routine, RunSummary, Snapshot, Status, TopicTag,
 };
 use callimachus_core::storage::StorageBackend;
 
@@ -152,6 +152,12 @@ impl Snap {
                 bytes: Bytes::default(),
                 executed_in_data: vec![],
                 observations: vec![],
+                claims: vec![],
+                llm_artifacts: 0,
+                value_changes: BTreeMap::new(),
+                state_sources: BTreeMap::new(),
+                review: vec![],
+                warnings: vec![],
             },
         }
     }
@@ -180,6 +186,7 @@ impl Snap {
                 reached,
                 truncated_runs: vec![],
                 stats: BTreeMap::new(),
+                reason: None,
             });
         }
         let ranges = if r.ranges.is_empty() {
@@ -223,6 +230,11 @@ impl Snap {
             entered_by: vec![],
             runs: 1,
             poked_runs: 0,
+            role: None,
+            status: Status::Open,
+            llm_purpose: false,
+            reasons: vec![],
+            unreached: false,
         });
         self
     }
@@ -237,6 +249,8 @@ impl Snap {
             observed: observed.to_vec(),
             highest: observed.iter().max().copied(),
             targets: targets.to_vec(),
+            ambiguous: vec![],
+            per_run: vec![],
         });
         self
     }
