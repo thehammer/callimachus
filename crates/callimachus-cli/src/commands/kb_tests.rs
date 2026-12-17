@@ -163,7 +163,7 @@ fn runs_list_says_so_when_nothing_is_registered() {
 fn registering_the_same_run_twice_is_harmless() {
     let f = Fixture::new();
     let a = f.run(&reaches_first_two());
-    runs_add(&f.db, CORP, &[a.clone()]).unwrap();
+    runs_add(&f.db, CORP, std::slice::from_ref(&a)).unwrap();
     runs_add(&f.db, CORP, &[a]).unwrap();
     assert_eq!(runs_list(&f.db, CORP).unwrap().lines().count(), 1);
 }

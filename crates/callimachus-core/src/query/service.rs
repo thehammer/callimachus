@@ -1467,6 +1467,11 @@ fn word_to_chapter_number(word: &str) -> Option<u32> {
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
+/// A count from the corpus config's `counts` (merged from a bundle manifest).
+fn config_count(config: &serde_json::Value, key: &str) -> Option<u64> {
+    config.get("counts")?.get(key)?.as_u64()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2296,9 +2301,4 @@ mod tests {
             "c2 was never indexed so last_indexed_at should be None"
         );
     }
-}
-
-/// A count from the corpus config's `counts` (merged from a bundle manifest).
-fn config_count(config: &serde_json::Value, key: &str) -> Option<u64> {
-    config.get("counts")?.get(key)?.as_u64()
 }

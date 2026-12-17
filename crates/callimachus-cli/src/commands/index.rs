@@ -368,6 +368,28 @@ fn pass_rank(pass: &Pass) -> u8 {
     }
 }
 
+/// For binary-export corpora, merge the bundle manifest (platform, program
+/// hash, counts) into the stored corpus config again, so re-indexing picks up
+/// a re-exported bundle. Other corpora are returned unchanged.
+fn refresh_binexport_config(
+    db: &dyn StorageBackend,
+    mut corpus: callimachus_core::types::Corpus,
+) -> Result<callimachus_core::types::Corpus> {
+    if corpus.kind != "binary-export" {
+        return Ok(corpus);
+    }
+    let mut config = corpus.config.clone();
+    callimachus_adapter_binexport::merge_platform_config(
+        &mut config,
+        std::path::Path::new(&corpus.source),
+    )?;
+    if config != corpus.config {
+        db.corpus_set_config(&corpus.id, &config)?;
+        corpus.config = config;
+    }
+    Ok(corpus)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -896,26 +918,4 @@ mod tests {
         let text = crate::commands::inspect::format_artifacts(&records);
         assert!(text.contains("fun_c") && text.contains("purpose:"));
     }
-}
-
-/// For binary-export corpora, merge the bundle manifest (platform, program
-/// hash, counts) into the stored corpus config again, so re-indexing picks up
-/// a re-exported bundle. Other corpora are returned unchanged.
-fn refresh_binexport_config(
-    db: &dyn StorageBackend,
-    mut corpus: callimachus_core::types::Corpus,
-) -> Result<callimachus_core::types::Corpus> {
-    if corpus.kind != "binary-export" {
-        return Ok(corpus);
-    }
-    let mut config = corpus.config.clone();
-    callimachus_adapter_binexport::merge_platform_config(
-        &mut config,
-        std::path::Path::new(&corpus.source),
-    )?;
-    if config != corpus.config {
-        db.corpus_set_config(&corpus.id, &config)?;
-        corpus.config = config;
-    }
-    Ok(corpus)
 }

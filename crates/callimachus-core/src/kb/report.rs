@@ -123,6 +123,13 @@ pub struct Counts {
     pub review_mid_block: u64,
 }
 
+impl Counts {
+    /// Items needing review: executed-in-data, overlaps and mid-block entries.
+    pub fn review_total(&self) -> u64 {
+        self.review_in_data + self.review_overlaps + self.review_mid_block
+    }
+}
+
 fn routines_in<'a>(s: &'a Snapshot, topic: Option<&'a str>) -> impl Iterator<Item = &'a Routine> {
     s.routines
         .iter()
@@ -241,12 +248,13 @@ fn hidden_line(h: &HiddenRegion) -> String {
     line
 }
 
-/// Topics present on routines, sorted.
-fn topics(s: &Snapshot) -> Vec<String> {
+/// Topics present on routines, sorted; only `topic` when one is given.
+fn shown_topics(s: &Snapshot, topic: Option<&str>) -> Vec<String> {
     let set: BTreeSet<&str> = s
         .routines
         .iter()
         .flat_map(|r| r.topics.iter().map(|t| t.topic.as_str()))
+        .filter(|t| topic.is_none_or(|x| x == *t))
         .collect();
     set.into_iter().map(str::to_string).collect()
 }
@@ -435,11 +443,7 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
     ));
 
     // Topic table.
-    let all_topics = topics(s);
-    let shown: Vec<&String> = all_topics
-        .iter()
-        .filter(|t| topic.is_none_or(|x| x == t.as_str()))
-        .collect();
+    let shown = shown_topics(s, topic);
     if shown.is_empty() {
         out.push_str("topics: none\n\n");
     } else {
@@ -447,7 +451,7 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
             "{:<14}{:>9}{:>9}{:>13}{:>8}{:>9}{:>13}  player-facing\n",
             "topic", "routines", "reached", "static-only", "blocks", "reached", "static-only"
         ));
-        for t in shown {
+        for t in &shown {
             let tc = counts(s, Some(t));
             let pf = if s.player_facing_topics.contains(t) {
                 "yes"
@@ -515,7 +519,7 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
     }
     out.push_str(&format!(
         "conflicts and review items: {}  (executed inside data {}, overlaps {}, entered mid-block {})\n",
-        c.review_in_data + c.review_overlaps + c.review_mid_block,
+        c.review_total(),
         c.review_in_data,
         c.review_overlaps,
         c.review_mid_block
@@ -536,10 +540,8 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
     out.push('\n');
     let (total, large) = evidence_totals(s);
     out.push_str(&format!(
-        "evidence {} of {} per cartridge; runs over {}: {}\n",
+        "evidence {} of 5 GB per cartridge; runs over 100 MB: {}\n",
         human_bytes(total),
-        "5 GB",
-        "100 MB",
         if large.is_empty() {
             "none".to_string()
         } else {
@@ -586,9 +588,8 @@ pub fn report_json(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
             }),
         );
     }
-    let topic_rows: Vec<Value> = topics(s)
+    let topic_rows: Vec<Value> = shown_topics(s, topic)
         .iter()
-        .filter(|t| topic.is_none_or(|x| x == t.as_str()))
         .map(|t| {
             let tc = counts(s, Some(t));
             json!({
@@ -655,7 +656,7 @@ pub fn report_json(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
         },
         "hidden_regions": s.hidden.iter().map(hidden_json).collect::<Vec<_>>(),
         "review": {
-            "total": c.review_in_data + c.review_overlaps + c.review_mid_block,
+            "total": c.review_total(),
             "executed_in_data": expandable(c.review_in_data, "executed-in-data"),
             "overlaps": expandable(c.review_overlaps, "overlaps"),
             "mid_block": expandable(c.review_mid_block, "mid-block"),

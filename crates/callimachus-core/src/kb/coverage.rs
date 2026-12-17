@@ -303,14 +303,38 @@ fn entered_list(m: BTreeMap<u64, (u64, String, u64)>) -> Vec<EnteredFrom> {
     v
 }
 
+/// First sightings of a pc: the runs that executed it and the earliest of them.
+type PcSightings = BTreeMap<u64, (BTreeSet<String>, FirstSeen)>;
+/// Entering edges by source pc: `(frame, run, target pc)`.
+type EntryMap = BTreeMap<u64, (u64, String, u64)>;
+/// A function's blocks, by function address.
+type RoutineBlocks = BTreeMap<u64, Vec<usize>>;
+/// Topics by entity or routine id.
+type TopicMap<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+/// Record that `run` executed `pc` (first seen at `here`).
+fn note_pc(sightings: &mut PcSightings, pc: u64, run: &str, here: FirstSeen) {
+    let e = sightings
+        .entry(pc)
+        .or_insert_with(|| (BTreeSet::new(), here.clone()));
+    e.0.insert(run.to_string());
+    if here < e.1 {
+        e.1 = here;
+    }
+}
+
 /// Run the join.
 pub fn join(input: &JoinInput) -> Snapshot {
     let code = input.code;
-    let mask = input.address_mask;
     let config = input.config;
-    let variables = variable_addresses(input.facts, mask);
+    let functions: &[CodeFunction] = &code.functions;
+    let func_index: BTreeMap<u64, usize> = functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.address, i))
+        .collect();
 
-    // ── Runs ────────────────────────────────────────────────────────────────
+    let variables = variable_addresses(input.facts, input.address_mask);
     let mut runs: Vec<&RunInput> = input.runs.iter().collect();
     runs.sort_by(|a, b| a.id().cmp(b.id()));
     let resolved: Vec<&EvidenceRun> = runs
@@ -320,9 +344,80 @@ pub fn join(input: &JoinInput) -> Snapshot {
             RunInput::Unresolved { .. } => None,
         })
         .collect();
-    let mut summaries = Vec::new();
-    for r in &runs {
-        summaries.push(match r {
+    let summaries = summarize_runs(&runs, config, &variables, input.address_mask);
+
+    let (mut blocks, block_index) = build_blocks(code);
+
+    let claims = collect_claims(input, &blocks, &func_index);
+    let overlaps = find_overlaps(&claims);
+    let (bytes, class_ranges) = classify_bytes(&claims, overlaps, code.program_size);
+    let data_spans = data_spans(&class_ranges);
+
+    let observed = observe_coverage(&resolved, &blocks, &block_index, &data_spans);
+    apply_block_stats(&mut blocks, &observed.observations, &summaries, config);
+
+    let mut hidden = group_hidden_regions(observed.hidden_pcs, functions);
+    let routine_blocks = routine_blocks(&blocks);
+    let (routine_entries, dispatch) = trace_edges(
+        &resolved,
+        code,
+        &func_index,
+        &blocks,
+        &routine_blocks,
+        &mut hidden,
+    );
+
+    let routines = build_routines(
+        input,
+        &blocks,
+        &routine_blocks,
+        &observed.observations,
+        &summaries,
+        routine_entries,
+    );
+
+    let mid_block = mid_blocks(observed.mid, &blocks);
+    let executed_in_data = executed_in_data(observed.in_data, &claims);
+    let outside_image: Vec<OutsidePc> = observed
+        .outside
+        .into_iter()
+        .map(|(pc, (runs, first))| OutsidePc {
+            pc,
+            runs: runs.into_iter().collect(),
+            first,
+        })
+        .collect();
+
+    Snapshot {
+        format: SNAPSHOT_FORMAT,
+        corpus_id: input.corpus_id.to_string(),
+        input_digest: input.input_digest.clone(),
+        blocks_in_bundle: code.blocks.is_some(),
+        states: config.states.iter().map(|s| s.name.clone()).collect(),
+        player_facing_topics: config.player_facing_topics.clone(),
+        runs: summaries,
+        routines,
+        blocks,
+        hidden,
+        outside_image,
+        mid_block,
+        dispatch,
+        bytes,
+        executed_in_data,
+        observations: observed.observations,
+    }
+}
+
+// ── Runs ────────────────────────────────────────────────────────────────────
+
+fn summarize_runs(
+    runs: &[&RunInput],
+    config: &KbConfig,
+    variables: &BTreeMap<String, u64>,
+    mask: Option<u64>,
+) -> Vec<RunSummary> {
+    runs.iter()
+        .map(|r| match r {
             RunInput::Unresolved { id, path, reason } => RunSummary {
                 id: id.clone(),
                 path: path.clone(),
@@ -341,7 +436,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
                     run.states.keys().map(|k| (*k, vec![])).collect();
                 let mut unevaluable = BTreeMap::new();
                 for s in &config.states {
-                    match matching_states(&s.when, &run.watch, &run.states, &variables, mask) {
+                    match matching_states(&s.when, &run.watch, &run.states, variables, mask) {
                         Ok(ks) => {
                             for k in ks {
                                 named.entry(k).or_default().push(s.name.clone());
@@ -366,16 +461,15 @@ pub fn join(input: &JoinInput) -> Snapshot {
                     unevaluable,
                 }
             }
-        });
-    }
+        })
+        .collect()
+}
 
-    // ── Blocks ──────────────────────────────────────────────────────────────
-    let functions: &[CodeFunction] = &code.functions;
-    let func_index: BTreeMap<u64, usize> = functions
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.address, i))
-        .collect();
+// ── Blocks ──────────────────────────────────────────────────────────────────
+
+/// The static blocks (or one pseudo-block per function when the bundle has
+/// none) and an index from pc to the blocks containing it.
+fn build_blocks(code: &CodeMap) -> (Vec<Block>, BlockIndex) {
     let mut blocks: Vec<Block> = Vec::new();
     let mut spans = Vec::new();
     match &code.blocks {
@@ -395,7 +489,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
             }
         }
         None => {
-            let mut sorted: Vec<&CodeFunction> = functions.iter().collect();
+            let mut sorted: Vec<&CodeFunction> = code.functions.iter().collect();
             sorted.sort_by_key(|f| f.address);
             for f in sorted {
                 let end = f.ranges.iter().map(|r| r.1).max().unwrap_or(f.address);
@@ -413,20 +507,95 @@ pub fn join(input: &JoinInput) -> Snapshot {
             }
         }
     }
-    let block_index = BlockIndex::new(spans);
+    (blocks, BlockIndex::new(spans))
+}
 
-    // ── Bytes ───────────────────────────────────────────────────────────────
-    let in_program =
-        |space: Option<&str>| space.is_some_and(|s| config.program_spaces.iter().any(|p| p == s));
-    let mut claims: Vec<Claim> = Vec::new();
-    let fname = |addr: u64| {
-        func_index
-            .get(&addr)
-            .map(|&i| functions[i].name.clone())
-            .unwrap_or_default()
-    };
+fn routine_blocks(blocks: &[Block]) -> RoutineBlocks {
+    let mut m = RoutineBlocks::new();
+    for (i, b) in blocks.iter().enumerate() {
+        m.entry(b.function).or_default().push(i);
+    }
+    m
+}
+
+/// Fill in each block's `any` and named-state aggregates, and `reached`.
+fn apply_block_stats(
+    blocks: &mut [Block],
+    observations: &[RunObservations],
+    summaries: &[RunSummary],
+    config: &KbConfig,
+) {
+    let named_of: BTreeMap<&str, &BTreeMap<u32, Vec<String>>> = summaries
+        .iter()
+        .filter(|s| s.resolved())
+        .map(|s| (s.id.as_str(), &s.named))
+        .collect();
+    for (b, stat) in block_stats(observations, &|_, _| true) {
+        blocks[b].reached = true;
+        blocks[b].stats.insert(ANY_STATE.to_string(), stat);
+    }
+    for s in &config.states {
+        let name = s.name.as_str();
+        let select = |run: &str, k: u32| {
+            named_of
+                .get(run)
+                .and_then(|m| m.get(&k))
+                .is_some_and(|names| names.iter().any(|n| n == name))
+        };
+        for (b, stat) in block_stats(observations, &select) {
+            blocks[b].stats.insert(name.to_string(), stat);
+        }
+    }
+}
+
+// ── Bytes ───────────────────────────────────────────────────────────────────
+
+fn in_program(config: &KbConfig, space: Option<&str>) -> bool {
+    space.is_some_and(|s| config.program_spaces.iter().any(|p| p == s))
+}
+
+/// Every claim on the program image: code, tables, assets and fill, clipped
+/// to the program size and sorted.
+fn collect_claims(
+    input: &JoinInput,
+    blocks: &[Block],
+    func_index: &BTreeMap<u64, usize>,
+) -> Vec<Claim> {
+    let code = input.code;
+    let mut claims = code_claims(code, blocks, func_index);
+    table_claims(input, &mut claims);
+    asset_claims(input, &mut claims);
+    for r in &code.fill {
+        claims.push(Claim {
+            start: r.start,
+            end: r.end,
+            class: FILL,
+            label: format!("fill 0x{:02x}", r.byte),
+        });
+    }
+    if let Some(size) = code.program_size {
+        claims.retain(|c| c.start < size);
+        for c in &mut claims {
+            c.end = c.end.min(size.saturating_sub(1));
+        }
+    }
+    claims.sort_by(|a, b| {
+        (a.start, a.end, a.class, &a.label).cmp(&(b.start, b.end, b.class, &b.label))
+    });
+    claims
+}
+
+fn code_claims(code: &CodeMap, blocks: &[Block], func_index: &BTreeMap<u64, usize>) -> Vec<Claim> {
+    let functions = &code.functions;
+    let mut claims = Vec::new();
     if code.blocks.is_some() {
-        for b in &blocks {
+        let fname = |addr: u64| {
+            func_index
+                .get(&addr)
+                .map(|&i| functions[i].name.clone())
+                .unwrap_or_default()
+        };
+        for b in blocks {
             claims.push(Claim {
                 start: b.start,
                 end: b.end,
@@ -446,11 +615,17 @@ pub fn join(input: &JoinInput) -> Snapshot {
             }
         }
     }
+    claims
+}
+
+/// Table claims from the code map's tables and from dossier `table` facts.
+fn table_claims(input: &JoinInput, claims: &mut Vec<Claim>) {
+    let mask = input.address_mask;
     let table_facts: Vec<&FactRecord> = input
         .facts
         .iter()
         .map(|f| &f.fact)
-        .filter(|f| f.kind == "table" && in_program(f.space()))
+        .filter(|f| f.kind == "table" && in_program(input.config, f.space()))
         .collect();
     let fact_at = |addr: u64| {
         table_facts
@@ -463,12 +638,10 @@ pub fn join(input: &JoinInput) -> Snapshot {
             })
             .copied()
     };
-    let mut table_widths: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-    for t in &code.tables {
+    for t in &input.code.tables {
         let width = t
             .width
             .or_else(|| fact_at(t.address).and_then(table_fact_width));
-        table_widths.insert(t.address, width);
         if let (Some(w), Some(n)) = (width, t.count)
             && w * n > 0
         {
@@ -498,8 +671,13 @@ pub fn join(input: &JoinInput) -> Snapshot {
             });
         }
     }
+}
+
+/// Asset claims from dossier `asset` facts: `start`/`end`, else `address`/`size`.
+fn asset_claims(input: &JoinInput, claims: &mut Vec<Claim>) {
+    let mask = input.address_mask;
     for f in input.facts.iter().map(|f| &f.fact) {
-        if f.kind != "asset" || !in_program(f.space()) {
+        if f.kind != "asset" || !in_program(input.config, f.space()) {
             continue;
         }
         let range = match (data_int(&f.data, "start"), data_int(&f.data, "end")) {
@@ -521,50 +699,53 @@ pub fn join(input: &JoinInput) -> Snapshot {
             }
         }
     }
-    for r in &code.fill {
-        claims.push(Claim {
-            start: r.start,
-            end: r.end,
-            class: FILL,
-            label: format!("fill 0x{:02x}", r.byte),
-        });
-    }
-    if let Some(size) = code.program_size {
-        claims.retain(|c| c.start < size);
-        for c in &mut claims {
-            c.end = c.end.min(size.saturating_sub(1));
-        }
-    }
-    claims.sort_by(|a, b| {
-        (a.start, a.end, a.class, &a.label).cmp(&(b.start, b.end, b.class, &b.label))
-    });
+}
 
-    // Overlaps between claims of different classes.
+/// Overlaps between claims of different classes (`claims` sorted by start).
+fn find_overlaps(claims: &[Claim]) -> Vec<Overlap> {
     let mut overlaps: Vec<Overlap> = Vec::new();
-    {
-        let mut active: Vec<usize> = Vec::new();
-        for (i, c) in claims.iter().enumerate() {
-            active.retain(|&j| claims[j].end >= c.start);
-            for &j in &active {
-                let o = &claims[j];
-                if o.class != c.class {
-                    let (first, second) = if o.class < c.class { (o, c) } else { (c, o) };
-                    overlaps.push(Overlap {
-                        start: c.start.max(o.start),
-                        end: c.end.min(o.end),
-                        first: first.label.clone(),
-                        second: second.label.clone(),
-                    });
-                }
+    let mut active: Vec<usize> = Vec::new();
+    for (i, c) in claims.iter().enumerate() {
+        active.retain(|&j| claims[j].end >= c.start);
+        for &j in &active {
+            let o = &claims[j];
+            if o.class != c.class {
+                let (first, second) = if o.class < c.class { (o, c) } else { (c, o) };
+                overlaps.push(Overlap {
+                    start: c.start.max(o.start),
+                    end: c.end.min(o.end),
+                    first: first.label.clone(),
+                    second: second.label.clone(),
+                });
             }
-            active.push(i);
         }
-        overlaps.sort_by(|a, b| {
-            (a.start, a.end, &a.first, &a.second).cmp(&(b.start, b.end, &b.first, &b.second))
-        });
-        overlaps.dedup();
+        active.push(i);
     }
+    overlaps.sort_by(|a, b| {
+        (a.start, a.end, &a.first, &a.second).cmp(&(b.start, b.end, &b.first, &b.second))
+    });
+    overlaps.dedup();
+    overlaps
+}
 
+fn byte_ranges(ranges: &[(u64, u64)]) -> Vec<ByteRange> {
+    ranges
+        .iter()
+        .map(|&(start, end)| ByteRange {
+            start,
+            end,
+            claimant: None,
+        })
+        .collect()
+}
+
+/// Per-class byte counts and ranges. Earlier classes win overlapping bytes.
+/// Also returns each class's own (post-precedence) ranges, indexed by class.
+fn classify_bytes(
+    claims: &[Claim],
+    overlaps: Vec<Overlap>,
+    program_size: Option<u64>,
+) -> (Bytes, Vec<Vec<(u64, u64)>>) {
     let mut class_ranges: Vec<Vec<(u64, u64)>> = Vec::new();
     let mut claimed: Vec<(u64, u64)> = Vec::new();
     for class in [CODE, TABLE, ASSET, FILL] {
@@ -580,7 +761,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         class_ranges.push(own);
     }
     let mut bytes = Bytes {
-        size: code.program_size,
+        size: program_size,
         overlaps,
         ..Default::default()
     };
@@ -589,21 +770,11 @@ pub fn join(input: &JoinInput) -> Snapshot {
         bytes
             .counts
             .insert(name.to_string(), intervals::total(ranges));
-        bytes.ranges.insert(
-            name.to_string(),
-            ranges
-                .iter()
-                .map(|&(start, end)| ByteRange {
-                    start,
-                    end,
-                    claimant: None,
-                })
-                .collect(),
-        );
+        bytes.ranges.insert(name.to_string(), byte_ranges(ranges));
     }
     bytes.counts.insert("unreached".into(), 0);
     bytes.ranges.insert("unreached".into(), vec![]);
-    if let Some(size) = code.program_size {
+    if let Some(size) = program_size {
         let rest = if size == 0 {
             vec![]
         } else {
@@ -612,37 +783,59 @@ pub fn join(input: &JoinInput) -> Snapshot {
         bytes
             .counts
             .insert("unclassified".into(), intervals::total(&rest));
-        bytes.ranges.insert(
-            "unclassified".into(),
-            rest.into_iter()
-                .map(|(start, end)| ByteRange {
-                    start,
-                    end,
-                    claimant: None,
-                })
-                .collect(),
-        );
+        bytes
+            .ranges
+            .insert("unclassified".into(), byte_ranges(&rest));
     }
-    // Data-class lookup for executed pcs.
-    let mut data_spans: Vec<(u64, u64, usize)> = Vec::new();
+    (bytes, class_ranges)
+}
+
+/// Sorted `(start, end, class)` spans of the data classes, for pc lookup.
+fn data_spans(class_ranges: &[Vec<(u64, u64)>]) -> Vec<(u64, u64, usize)> {
+    let mut spans: Vec<(u64, u64, usize)> = Vec::new();
     for class in [TABLE, ASSET, FILL] {
         for &(a, b) in &class_ranges[class] {
-            data_spans.push((a, b, class));
+            spans.push((a, b, class));
         }
     }
-    data_spans.sort_unstable();
-    let data_class_at = |pc: u64| -> Option<usize> {
-        let i = data_spans.partition_point(|s| s.0 <= pc);
-        (i > 0 && data_spans[i - 1].1 >= pc).then(|| data_spans[i - 1].2)
-    };
+    spans.sort_unstable();
+    spans
+}
 
-    // ── Coverage rows ───────────────────────────────────────────────────────
-    let mut observations: Vec<RunObservations> = Vec::new();
-    let mut hidden_pcs: BTreeMap<u64, (BTreeSet<String>, FirstSeen)> = BTreeMap::new();
-    let mut outside: BTreeMap<u64, (BTreeSet<String>, FirstSeen)> = BTreeMap::new();
-    let mut mid: BTreeMap<usize, (u64, String, u64)> = BTreeMap::new(); // block → (frame, run, pc)
-    let mut in_data: BTreeMap<u64, (usize, FirstSeen)> = BTreeMap::new();
-    for run in &resolved {
+fn data_class_at(spans: &[(u64, u64, usize)], pc: u64) -> Option<usize> {
+    let i = spans.partition_point(|s| s.0 <= pc);
+    (i > 0 && spans[i - 1].1 >= pc).then(|| spans[i - 1].2)
+}
+
+// ── Coverage rows ───────────────────────────────────────────────────────────
+
+/// What the runs' coverage rows say, before regions and edges are derived.
+struct Observed {
+    observations: Vec<RunObservations>,
+    /// Executed pcs in no block.
+    hidden_pcs: PcSightings,
+    /// Executed pcs outside the run's code range.
+    outside: PcSightings,
+    /// Block → `(frame, run, pc)` of the earliest mid-block execution.
+    mid: BTreeMap<usize, (u64, String, u64)>,
+    /// Executed pcs inside data-class bytes: pc → `(class, first seen)`.
+    in_data: BTreeMap<u64, (usize, FirstSeen)>,
+}
+
+fn observe_coverage(
+    resolved: &[&EvidenceRun],
+    blocks: &[Block],
+    block_index: &BlockIndex,
+    data_spans: &[(u64, u64, usize)],
+) -> Observed {
+    let mut observed = Observed {
+        observations: Vec::new(),
+        hidden_pcs: BTreeMap::new(),
+        outside: BTreeMap::new(),
+        mid: BTreeMap::new(),
+        in_data: BTreeMap::new(),
+    };
+    for run in resolved {
         let mut rows: Vec<(u32, u32, u64, u64)> = Vec::new();
         for row in &run.coverage {
             let here = FirstSeen {
@@ -650,17 +843,12 @@ pub fn join(input: &JoinInput) -> Snapshot {
                 run: run.id.clone(),
             };
             if row.pc < run.code_range.0 || row.pc > run.code_range.1 {
-                let e = outside
-                    .entry(row.pc)
-                    .or_insert_with(|| (BTreeSet::new(), here.clone()));
-                e.0.insert(run.id.clone());
-                if here < e.1 {
-                    e.1 = here;
-                }
+                note_pc(&mut observed.outside, row.pc, &run.id, here);
                 continue;
             }
-            if let Some(class) = data_class_at(row.pc) {
-                let e = in_data
+            if let Some(class) = data_class_at(data_spans, row.pc) {
+                let e = observed
+                    .in_data
                     .entry(row.pc)
                     .or_insert_with(|| (class, here.clone()));
                 if here < e.1 {
@@ -674,56 +862,33 @@ pub fn join(input: &JoinInput) -> Snapshot {
                     rows.push((b as u32, row.state, row.frames, row.first));
                 } else {
                     let cand = (row.first, run.id.clone(), row.pc);
-                    match mid.get(&b) {
+                    match observed.mid.get(&b) {
                         Some(cur) if *cur <= cand => {}
                         _ => {
-                            mid.insert(b, cand);
+                            observed.mid.insert(b, cand);
                         }
                     }
                 }
             }
             if !any {
-                let e = hidden_pcs
-                    .entry(row.pc)
-                    .or_insert_with(|| (BTreeSet::new(), here.clone()));
-                e.0.insert(run.id.clone());
-                if here < e.1 {
-                    e.1 = here;
-                }
+                note_pc(&mut observed.hidden_pcs, row.pc, &run.id, here);
             }
         }
         rows.sort_unstable();
         rows.dedup();
-        observations.push(RunObservations {
+        observed.observations.push(RunObservations {
             run: run.id.clone(),
             rows,
         });
     }
+    observed
+}
 
-    // Block stats: `any` and each named state.
-    let named_of: BTreeMap<&str, &BTreeMap<u32, Vec<String>>> = summaries
-        .iter()
-        .filter(|s| s.resolved())
-        .map(|s| (s.id.as_str(), &s.named))
-        .collect();
-    for (b, stat) in block_stats(&observations, &|_, _| true) {
-        blocks[b].reached = true;
-        blocks[b].stats.insert(ANY_STATE.to_string(), stat);
-    }
-    for s in &config.states {
-        let name = s.name.as_str();
-        let select = |run: &str, k: u32| {
-            named_of
-                .get(run)
-                .and_then(|m| m.get(&k))
-                .is_some_and(|names| names.iter().any(|n| n == name))
-        };
-        for (b, stat) in block_stats(&observations, &select) {
-            blocks[b].stats.insert(name.to_string(), stat);
-        }
-    }
+// ── Hidden regions ──────────────────────────────────────────────────────────
 
-    // ── Hidden regions ──────────────────────────────────────────────────────
+/// Group executed hidden pcs into regions (gaps up to [`REGION_GAP`] merge),
+/// each tagged with the lowest-addressed function whose ranges it touches.
+fn group_hidden_regions(hidden_pcs: PcSightings, functions: &[CodeFunction]) -> Vec<HiddenRegion> {
     let mut hidden: Vec<HiddenRegion> = Vec::new();
     for (pc, (runs_set, first)) in hidden_pcs {
         match hidden.last_mut() {
@@ -766,10 +931,24 @@ pub fn join(input: &JoinInput) -> Snapshot {
                 name: f.name.clone(),
             });
     }
+    hidden
+}
 
-    // ── Edges: routine entries, region entries, dispatch ───────────────────
-    let mut routine_entries: BTreeMap<u64, BTreeMap<u64, (u64, String, u64)>> = BTreeMap::new();
-    let mut region_entries: BTreeMap<usize, BTreeMap<u64, (u64, String, u64)>> = BTreeMap::new();
+// ── Edges: routine entries, region entries, dispatch ───────────────────────
+
+/// Walk the runs' edges. Sets `entered_from`/`entry` on `hidden` regions and
+/// returns the entering edges per routine plus dispatch-table observations.
+fn trace_edges(
+    resolved: &[&EvidenceRun],
+    code: &CodeMap,
+    func_index: &BTreeMap<u64, usize>,
+    blocks: &[Block],
+    routine_blocks: &RoutineBlocks,
+    hidden: &mut [HiddenRegion],
+) -> (BTreeMap<u64, EntryMap>, Vec<DispatchObservation>) {
+    let functions = &code.functions;
+    let mut routine_entries: BTreeMap<u64, EntryMap> = BTreeMap::new();
+    let mut region_entries: BTreeMap<usize, EntryMap> = BTreeMap::new();
     let mut dispatch_targets: BTreeMap<u64, Vec<(usize, u32)>> = BTreeMap::new();
     let code_tables: Vec<_> = code
         .tables
@@ -795,13 +974,6 @@ pub fn join(input: &JoinInput) -> Snapshot {
         let i = hidden.partition_point(|r| r.lowest <= pc);
         (i > 0 && hidden[i - 1].highest >= pc).then(|| i - 1)
     };
-    let routine_blocks: BTreeMap<u64, Vec<usize>> = {
-        let mut m: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (i, b) in blocks.iter().enumerate() {
-            m.entry(b.function).or_default().push(i);
-        }
-        m
-    };
     let inside_routine = |f: &CodeFunction, pc: u64| {
         f.contains(pc)
             || routine_blocks.get(&f.address).is_some_and(|bs| {
@@ -809,7 +981,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
                     .any(|&b| blocks[b].start <= pc && pc <= blocks[b].end)
             })
     };
-    for run in &resolved {
+    for run in resolved {
         for e in &run.edges {
             if let Some(&fi) = func_index.get(&e.to)
                 && !inside_routine(&functions[fi], e.from)
@@ -850,7 +1022,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         }
         hidden[ri].entered_from = list;
     }
-    let dispatch: Vec<DispatchObservation> = code_tables
+    let dispatch = code_tables
         .iter()
         .zip(dispatch_seen)
         .map(|(t, seen)| DispatchObservation {
@@ -861,9 +1033,15 @@ pub fn join(input: &JoinInput) -> Snapshot {
             observed: seen.into_iter().collect(),
         })
         .collect();
+    (routine_entries, dispatch)
+}
 
-    // ── Topics ──────────────────────────────────────────────────────────────
-    let mut topics_of_entity: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+// ── Topics ──────────────────────────────────────────────────────────────────
+
+/// Topics of each entity via fact anchors (`fact`), and of each edge source
+/// via `writes`/`uses_table` edges to such entities (`edge`).
+fn topic_maps<'a>(input: &'a JoinInput) -> (TopicMap<'a>, TopicMap<'a>) {
+    let mut topics_of_entity: TopicMap = BTreeMap::new();
     for f in input.facts {
         if let Some(t) = &f.fact.topic {
             for a in &f.anchors {
@@ -874,7 +1052,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
             }
         }
     }
-    let mut edge_topics: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut edge_topics: TopicMap = BTreeMap::new();
     for e in input.edges {
         if (e.kind == "writes" || e.kind == "uses_table")
             && let Some(ts) = topics_of_entity.get(e.to.as_str())
@@ -885,15 +1063,28 @@ pub fn join(input: &JoinInput) -> Snapshot {
                 .extend(ts.iter().copied());
         }
     }
+    (topics_of_entity, edge_topics)
+}
 
-    // ── Routines ────────────────────────────────────────────────────────────
+// ── Routines ────────────────────────────────────────────────────────────────
+
+fn build_routines(
+    input: &JoinInput,
+    blocks: &[Block],
+    routine_blocks: &RoutineBlocks,
+    observations: &[RunObservations],
+    summaries: &[RunSummary],
+    mut routine_entries: BTreeMap<u64, EntryMap>,
+) -> Vec<Routine> {
+    let config = input.config;
+    let (topics_of_entity, edge_topics) = topic_maps(input);
     let poked: BTreeSet<&str> = summaries
         .iter()
         .filter(|s| s.poked && s.resolved())
         .map(|s| s.id.as_str())
         .collect();
     let mut routine_runs: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
-    for obs in &observations {
+    for obs in observations {
         for &(b, ..) in &obs.rows {
             routine_runs
                 .entry(blocks[b as usize].function)
@@ -902,7 +1093,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         }
     }
     let mut routines: Vec<Routine> = Vec::new();
-    let mut sorted_funcs: Vec<&CodeFunction> = functions.iter().collect();
+    let mut sorted_funcs: Vec<&CodeFunction> = input.code.functions.iter().collect();
     sorted_funcs.sort_by_key(|f| f.address);
     for f in sorted_funcs {
         let entity_id = format!("{}:{}", input.corpus_id, f.entity_key);
@@ -925,6 +1116,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
             .filter(|s| states.contains(&s.name))
             .map(|s| s.name.clone())
             .collect();
+        // Fact-derived topics win over edge-derived ones for the same topic.
         let mut topics: BTreeMap<&str, &str> = BTreeMap::new();
         if let Some(ts) = edge_topics.get(entity_id.as_str()) {
             for t in ts {
@@ -964,10 +1156,14 @@ pub fn join(input: &JoinInput) -> Snapshot {
             poked_runs: run_set.iter().filter(|r| poked.contains(*r)).count() as u32,
         });
     }
+    routines
+}
 
-    // ── Review items ────────────────────────────────────────────────────────
-    let mid_block: Vec<MidBlock> = mid
-        .into_iter()
+// ── Review items ────────────────────────────────────────────────────────────
+
+/// Mid-block executions in blocks never entered at their start.
+fn mid_blocks(mid: BTreeMap<usize, (u64, String, u64)>, blocks: &[Block]) -> Vec<MidBlock> {
+    mid.into_iter()
         .filter(|(b, _)| !blocks[*b].reached)
         .map(|(b, (frame, run, pc))| MidBlock {
             function: blocks[b].function,
@@ -977,8 +1173,14 @@ pub fn join(input: &JoinInput) -> Snapshot {
             run,
             frame,
         })
-        .collect();
-    let executed_in_data: Vec<ExecutedInData> = in_data
+        .collect()
+}
+
+fn executed_in_data(
+    in_data: BTreeMap<u64, (usize, FirstSeen)>,
+    claims: &[Claim],
+) -> Vec<ExecutedInData> {
+    in_data
         .into_iter()
         .map(|(pc, (class, first))| {
             let claimant = claims
@@ -994,34 +1196,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
                 frame: first.frame,
             }
         })
-        .collect();
-    let outside_image: Vec<OutsidePc> = outside
-        .into_iter()
-        .map(|(pc, (runs, first))| OutsidePc {
-            pc,
-            runs: runs.into_iter().collect(),
-            first,
-        })
-        .collect();
-
-    Snapshot {
-        format: SNAPSHOT_FORMAT,
-        corpus_id: input.corpus_id.to_string(),
-        input_digest: input.input_digest.clone(),
-        blocks_in_bundle: code.blocks.is_some(),
-        states: config.states.iter().map(|s| s.name.clone()).collect(),
-        player_facing_topics: config.player_facing_topics.clone(),
-        runs: summaries,
-        routines,
-        blocks,
-        hidden,
-        outside_image,
-        mid_block,
-        dispatch,
-        bytes,
-        executed_in_data,
-        observations,
-    }
+        .collect()
 }
 
 #[cfg(test)]
