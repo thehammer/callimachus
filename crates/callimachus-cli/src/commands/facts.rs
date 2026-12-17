@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 use callimachus_core::corrections::CorrectionsEngine;
 use callimachus_core::corrections::fact_import::{self, fact_entity_id};
+use callimachus_core::indexing::EntityFilter;
+use callimachus_core::indexing::staleness::{StalePass, StaleReason, find_stale};
 use callimachus_core::query::service::QueryService;
 use callimachus_core::query::types::EntityInput;
 use callimachus_core::storage::StorageBackend;
@@ -47,7 +49,7 @@ pub fn run(cmd: FactsCommand, db: Arc<dyn StorageBackend>) -> Result<()> {
             corpus_id,
             paths,
             prune,
-        } => import(db.as_ref(), &corpus_id, &paths, prune),
+        } => import(&db, &corpus_id, &paths, prune),
         FactsCommand::List {
             corpus_id,
             kind,
@@ -58,8 +60,13 @@ pub fn run(cmd: FactsCommand, db: Arc<dyn StorageBackend>) -> Result<()> {
     }
 }
 
-fn import(db: &dyn StorageBackend, corpus_id: &str, paths: &[PathBuf], prune: bool) -> Result<()> {
-    let r = fact_import::import(db, corpus_id, paths, prune)?;
+fn import(
+    db: &Arc<dyn StorageBackend>,
+    corpus_id: &str,
+    paths: &[PathBuf],
+    prune: bool,
+) -> Result<()> {
+    let r = fact_import::import(db.as_ref(), corpus_id, paths, prune)?;
     println!(
         "added {}  changed {}  unchanged {}  retracted {}  rejected {}  warnings {}",
         r.added,
@@ -76,7 +83,36 @@ fn import(db: &dyn StorageBackend, corpus_id: &str, paths: &[PathBuf], prune: bo
     for line in &r.warnings {
         eprintln!("warning: {line}");
     }
+    match import_hint(db, corpus_id) {
+        Ok(Some(hint)) => println!("{hint}"),
+        Ok(None) => {}
+        Err(e) => eprintln!("warning: could not count entities with changed grounding: {e}"),
+    }
     Ok(())
+}
+
+/// After an import: how many entities' purposes were made with a grounding
+/// that has since changed (purpose pass only, to stay fast). `None` when none.
+pub fn import_hint(db: &Arc<dyn StorageBackend>, corpus_id: &str) -> Result<Option<String>> {
+    let corpus = db.corpus_require(corpus_id)?;
+    let adapter = crate::commands::index::resolve_adapter(
+        &corpus,
+        &crate::commands::index::default_registry(),
+    )?;
+    let changed = find_stale(
+        db,
+        &corpus,
+        adapter,
+        &[StalePass::Purpose],
+        &EntityFilter::All,
+        None,
+    )?
+    .iter()
+    .filter(|e| e.reason == StaleReason::GroundingChanged)
+    .count();
+    Ok((changed > 0).then(|| {
+        format!("{changed} entities now have changed grounding; run `calli stale {corpus_id}` to list them")
+    }))
 }
 
 fn list(

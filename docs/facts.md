@@ -6,7 +6,7 @@ port tells you the region". Callimachus imports such **facts** from JSON files,
 stores them as scholia (no LLM involved), anchors them to entities by address,
 and lets a game corpus link to a shared **reference corpus** for its platform.
 
-Facts live in the existing scholia table; no migration is involved.
+Facts live in the existing scholia table; no migration is involved. (Migration 020 only adds the grounding hash on artifacts; see "Propagation".)
 
 ## Fact format (format 1)
 
@@ -283,9 +283,9 @@ entities_with_context=N avg_lines=M`, and `--estimate` includes the block in its
 prompt lengths.
 
 The Layer-2 cache key includes a hash of the block, the annotated source and the
-mode, so a changed fact re-derives the entity's artifacts; entities with no
-grounding keep their old keys. Existing artifacts are not re-derived
-automatically: re-run with `--full --entities …`.
+mode; entities with no grounding keep their old keys. Each artifact also
+records that hash, so a changed fact re-derives exactly the entities it
+touches: see "Propagation".
 
 ### Inspecting
 
@@ -295,6 +295,66 @@ calli inspect grounding <corpus> <entity> [--mode none|facts|full]
 
 prints the block and the annotated source for one entity, with no LLM call.
 
+## Propagation
+
+Every summary (function chunks), purpose and contract records the hash of the
+grounding it was made with (`grounding_hash`, migration 020; `""` for an entity
+with no grounding). A pass skips an entity only when an artifact for the model
+exists **and** its hash equals the entity's current grounding hash. After a
+fact import, the next run therefore re-derives exactly the entities whose
+grounding changed, and skips the rest. Re-derivations caused by a changed hash
+are counted as `restaled` in the pass stats and logged
+(`[purpose] re-derived N entities whose grounding changed`).
+
+What changes an entity's grounding follows "How facts reach the LLM":
+
+- a fact about a variable or table re-derives the entities that read, write or
+  use it;
+- a fact about a routine re-derives that routine and its direct callers;
+- a layout change re-derives every function that touches a changed field;
+- a changed or new reference link, variant or region fact re-derives the
+  entities whose block mentions it;
+- a retracted fact re-derives what it used to ground.
+
+**No cascade.** The grounding holds facts only, never LLM-generated text, so
+re-deriving a routine does not make its callers stale: only a fact does. The
+summaries of files and the corpus summary, which are built from the summaries
+below them, are also not re-derived (they carry no grounding).
+
+**Upgrading.** Artifacts made before migration 020 have no recorded hash
+(`NULL`). They count as having an empty grounding: a corpus without facts is
+not re-derived after upgrading, while an entity that now has grounding is
+stale, since its artifact was made without it. Applying the migration needs no
+LLM run.
+
+`--full` still re-derives everything. `--grounding none` run over artifacts made
+with grounding re-derives them too (their grounding is now empty); pass the
+mode the artifacts were made with, or none, to keep them.
+
+### Listing what is stale
+
+```
+calli stale <corpus> [--pass summarize,purpose,contract] [--entities <spec>...] [--json]
+calli stale <corpus> --why <entity>
+```
+
+No LLM. Lists the entities whose current grounding hash differs from their
+artifact's, with the reason (`grounding changed`, or `no artifact` when the
+pass has not produced one), and a count per pass. `--entities` takes the same
+clauses as `calli index`. An entity counts as up to date when an artifact of
+any model has the current hash; the passes decide per model.
+
+`--why` prints the previous and the current block. The previous block is read
+from the Layer-2 cache entry the artifact was derived under (the block is
+stored with it); when that entry is gone, or the artifact pre-dates
+migration 020, it prints `previous block not recorded` next to the current one.
+
+`calli facts import` ends with
+`N entities now have changed grounding; run `calli stale <corpus>` to list them`
+when the import changed the grounding of entities that already have a purpose.
+`calli index --estimate` applies the same skip rule, so after an import its
+candidate count equals the stale count.
+
 ## CLI
 
 ```
@@ -303,6 +363,7 @@ calli facts import <corpus> <path>... [--prune]   # prints added/changed/unchang
 calli facts list <corpus> [--kind k] [--topic t] [--json]
 calli facts show <corpus> <fact-id>
 calli link addresses <collection>
+calli stale <corpus> [--pass p] [--entities spec] [--json] [--why entity]
 ```
 
 The MCP tool `list_facts {corpus_id, kind?, topic?}` lists facts; fact
