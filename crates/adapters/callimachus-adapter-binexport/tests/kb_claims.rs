@@ -1147,3 +1147,304 @@ async fn the_diff_line_counts_claims_that_changed_status() {
     .unwrap();
     assert_eq!(changed["items"][0]["id"], "ext.lock-on", "{changed}");
 }
+
+// ── A stale status never passes ──────────────────────────────────────────────
+
+/// `routine.weapon` verified by r1 (it executes 0x001000); `var.flow` inferred.
+async fn built_with_weapon_verified() -> (Fx, PathBuf) {
+    let fx = Fx::new().await;
+    fx.write_kb(
+        Some(json!({"format": 1, "checks": [
+            {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000"]}}}
+        ]})),
+        None,
+    );
+    let r1_dir = fx.register(&r1());
+    fx.build();
+    (fx, r1_dir)
+}
+
+fn ask_fact(fx: &Fx, fact: &str, require: Option<&str>) -> Value {
+    let input: FactQueryInput = serde_json::from_value(json!({
+        "corpus_id": CORP, "fact": fact, "require_status": require
+    }))
+    .unwrap();
+    ok(fx.query().fact(input))
+}
+
+fn list_all(fx: &Fx, require: Option<&str>) -> Value {
+    let input: ListFactsInput = serde_json::from_value(json!({
+        "corpus_id": CORP, "require_status": require
+    }))
+    .unwrap();
+    serde_json::to_value(ok(fx.query().list_facts(input))).unwrap()
+}
+
+fn list_item<'a>(out: &'a Value, id: &str) -> &'a Value {
+    out["facts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{out}"))
+        .iter()
+        .find(|f| f["id"] == id || f["refused"]["fact"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {out}"))
+}
+
+fn assert_refused_stale(v: &Value, fact: &str, why: &str) {
+    let r = &v["refused"];
+    assert_eq!(r["fact"], fact, "{v}");
+    assert_eq!(r["status"], "stale", "{v}");
+    let reason = r["reason"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(reason.contains("stale build: rebuild"), "{reason}");
+    assert!(reason.contains(why), "{reason}");
+}
+
+fn edited_weapon_fact() -> Value {
+    let mut f = routine_fact();
+    f["summary"] = json!("Fires the weapon, twice");
+    f
+}
+
+#[tokio::test]
+async fn an_unchanged_build_is_not_stale_and_still_passes_require() {
+    let (fx, _) = built_with_weapon_verified().await;
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_eq!(v["status"], "verified", "{v}");
+    assert!(v.get("stale").is_none_or(Value::is_null), "{v}");
+    let out = list_all(&fx, Some("verified"));
+    assert_eq!(list_item(&out, "routine.weapon")["status"], "verified");
+}
+
+#[tokio::test]
+async fn a_fact_edited_after_the_build_is_stale_and_refused_whatever_status_is_required() {
+    let (fx, _) = built_with_weapon_verified().await;
+    fx.import_facts(vec![edited_weapon_fact(), flow_fact()]);
+
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_refused_stale(&v, "routine.weapon", "edited");
+    // Stale is refused under any required status.
+    for status in ["inferred", "open", "contradicted"] {
+        let v = ask_fact(&fx, "routine.weapon", Some(status));
+        assert_eq!(v["refused"]["status"], "stale", "{status}: {v}");
+    }
+
+    let plain = ask_fact(&fx, "routine.weapon", None);
+    assert_eq!(plain["status"], "stale", "{plain}");
+    assert_eq!(plain["build_status"], "verified", "{plain}");
+    assert!(
+        plain["stale"].as_str().is_some_and(|s| !s.is_empty()),
+        "{plain}"
+    );
+
+    let out = list_all(&fx, Some("verified"));
+    assert_refused_stale(
+        &list_item(&out, "routine.weapon").clone(),
+        "routine.weapon",
+        "edited",
+    );
+    // The untouched fact is not stale.
+    assert_eq!(
+        list_item(&out, "var.flow")["refused"],
+        json!({"fact": "var.flow", "status": "inferred"})
+    );
+
+    let out = list_all(&fx, None);
+    assert_eq!(
+        list_item(&out, "routine.weapon")["status"],
+        "stale",
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn rebuilding_clears_a_stale_status() {
+    let (fx, _) = built_with_weapon_verified().await;
+    fx.import_facts(vec![edited_weapon_fact(), flow_fact()]);
+    assert_eq!(ask_fact(&fx, "routine.weapon", None)["status"], "stale");
+    fx.build();
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_eq!(v["status"], "verified", "{v}");
+}
+
+#[tokio::test]
+async fn a_fact_retracted_after_the_build_is_stale() {
+    let (fx, _) = built_with_weapon_verified().await;
+    // Importing with prune retracts the facts the file no longer lists.
+    fx.import_facts(vec![flow_fact()]);
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_refused_stale(&v, "routine.weapon", "retracted");
+    let plain = ask_fact(&fx, "routine.weapon", None);
+    assert_eq!(plain["status"], "stale", "{plain}");
+}
+
+#[tokio::test]
+async fn a_fact_added_after_the_build_is_stale_in_list_facts() {
+    let (fx, _) = built_with_weapon_verified().await;
+    let mut extra = flow_fact();
+    extra["id"] = json!("var.extra");
+    extra["data"]["address"] = json!("0xff0020");
+    fx.import_facts(vec![routine_fact(), flow_fact(), extra]);
+
+    let out = list_all(&fx, None);
+    assert_eq!(list_item(&out, "var.extra")["status"], "stale", "{out}");
+    let out = list_all(&fx, Some("inferred"));
+    assert_refused_stale(&list_item(&out, "var.extra").clone(), "var.extra", "added");
+    // Existing facts are unaffected.
+    assert_eq!(
+        list_item(&out, "routine.weapon")["refused"]["status"],
+        "verified"
+    );
+}
+
+#[tokio::test]
+async fn a_verified_claim_whose_run_folder_is_gone_is_stale_until_it_returns() {
+    let (fx, r1_dir) = built_with_weapon_verified().await;
+    let away = fx.scratch.path().join("away");
+    std::fs::rename(&r1_dir, &away).unwrap();
+
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_refused_stale(&v, "routine.weapon", "r1");
+    assert_eq!(ask_fact(&fx, "routine.weapon", None)["status"], "stale");
+    let out = list_all(&fx, Some("verified"));
+    assert_eq!(
+        list_item(&out, "routine.weapon")["refused"]["status"],
+        "stale"
+    );
+
+    std::fs::rename(&away, &r1_dir).unwrap();
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_eq!(v["status"], "verified", "{v}");
+}
+
+#[tokio::test]
+async fn a_verified_claim_whose_run_left_the_registry_is_stale() {
+    let (fx, _) = built_with_weapon_verified().await;
+    assert!(fx.db.kb_run_remove(CORP, "r1").unwrap());
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_refused_stale(&v, "routine.weapon", "r1");
+}
+
+#[tokio::test]
+async fn a_run_whose_evidence_file_is_deleted_makes_the_claim_stale() {
+    let (fx, r1_dir) = built_with_weapon_verified().await;
+    std::fs::remove_file(r1_dir.join("coverage.jsonl")).unwrap();
+    let v = ask_fact(&fx, "routine.weapon", Some("verified"));
+    assert_refused_stale(&v, "routine.weapon", "r1");
+}
+
+#[tokio::test]
+async fn a_missing_run_does_not_make_an_unobserved_claim_stale() {
+    // var.flow rests on no observation, so no run folder backs its status.
+    let (fx, r1_dir) = built_with_weapon_verified().await;
+    std::fs::rename(&r1_dir, fx.scratch.path().join("away")).unwrap();
+    let v = ask_fact(&fx, "var.flow", Some("inferred"));
+    assert_eq!(v["status"], "inferred", "{v}");
+}
+
+// ── Parse cache ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_rebuild_with_unchanged_runs_parses_nothing_and_gives_the_same_snapshot() {
+    let fx = Fx::new().await;
+    fx.register(&r1());
+    fx.register(&r2());
+    let first = fx.build();
+    assert_eq!(first.parsed_runs, 2);
+    let second = fx.build();
+    assert_eq!(second.parsed_runs, 0);
+    assert_eq!(
+        serde_json::to_string(&first.snapshot).unwrap(),
+        serde_json::to_string(&second.snapshot).unwrap()
+    );
+    assert!(!second.stored, "an identical result stores nothing");
+}
+
+#[tokio::test]
+async fn the_cache_row_of_a_registered_run_survives_its_folder_being_away_for_a_build() {
+    let fx = Fx::new().await;
+    let r1_dir = fx.register(&r1());
+    fx.register(&r2());
+    assert_eq!(fx.build().parsed_runs, 2);
+    assert!(fx.db.kb_run_cache_get(CORP, "r1").unwrap().is_some());
+
+    let away = fx.scratch.path().join("away");
+    std::fs::rename(&r1_dir, &away).unwrap();
+    let out = fx.build();
+    let r = out.snapshot.runs.iter().find(|r| r.id == "r1").unwrap();
+    assert!(r.unresolved.is_some(), "{r:?}");
+    assert!(
+        fx.db.kb_run_cache_get(CORP, "r1").unwrap().is_some(),
+        "a registered run keeps its cache row while its folder is missing"
+    );
+
+    std::fs::rename(&away, &r1_dir).unwrap();
+    let out = fx.build();
+    assert_eq!(out.parsed_runs, 0, "the cache still serves r1");
+    let r = out.snapshot.runs.iter().find(|r| r.id == "r1").unwrap();
+    assert!(r.unresolved.is_none(), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_run_removed_from_the_registry_loses_its_cache_row() {
+    let fx = Fx::new().await;
+    fx.register(&r1());
+    fx.register(&r2());
+    fx.build();
+    assert!(fx.db.kb_run_cache_get(CORP, "r2").unwrap().is_some());
+    assert!(fx.db.kb_run_remove(CORP, "r2").unwrap());
+    fx.build();
+    assert!(fx.db.kb_run_cache_get(CORP, "r2").unwrap().is_none());
+    assert!(fx.db.kb_run_cache_get(CORP, "r1").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_data_file_edited_in_place_with_its_hash_updated_is_parsed_again() {
+    let fx = Fx::new().await;
+    let dir = fx.register(&r1());
+    fx.build();
+    // The same run id and folder, one data file changed, run.json rehashed.
+    let mut changed = r1();
+    changed.coverage.push((0x1014, 1, 3, 400, 402));
+    changed.write(dir.parent().unwrap());
+    let out = fx.build();
+    assert_eq!(out.parsed_runs, 1);
+    assert!(
+        out.snapshot
+            .blocks
+            .iter()
+            .find(|b| b.start == 0x1014)
+            .unwrap()
+            .reached
+    );
+    assert_eq!(fx.build().parsed_runs, 0, "and then it is cached again");
+}
+
+#[tokio::test]
+async fn a_data_file_changed_without_updating_run_json_is_unresolved_even_when_cached() {
+    let fx = Fx::new().await;
+    let dir = fx.register(&r1());
+    assert_eq!(fx.build().parsed_runs, 1);
+    let cov = dir.join("coverage.jsonl");
+    let mut text = std::fs::read_to_string(&cov).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({"pc": "0x001014", "state": 1, "frames": 1, "first": 9, "last": 9})
+    ));
+    std::fs::write(&cov, text).unwrap();
+    let out = fx.build();
+    let r = out.snapshot.runs.iter().find(|r| r.id == "r1").unwrap();
+    assert!(
+        r.unresolved
+            .as_deref()
+            .is_some_and(|u| u.contains("hash mismatch")),
+        "{:?}",
+        r.unresolved
+    );
+    assert!(
+        !out.snapshot
+            .blocks
+            .iter()
+            .find(|b| b.start == 0x1014)
+            .unwrap()
+            .reached
+    );
+}

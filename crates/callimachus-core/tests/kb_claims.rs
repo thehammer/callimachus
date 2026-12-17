@@ -1667,7 +1667,8 @@ fn reasons(items: Vec<Value>) -> Value {
 }
 
 fn reason(target: &str, kind: &str, basis: &str, why: &str) -> Value {
-    json!({"target": target, "kind": kind, "basis": basis, "reason": why, "by": "owner"})
+    json!({"target": target, "kind": kind, "basis": basis, "reason": why, "by": "owner",
+           "evidence": "capture notes"})
 }
 
 fn reaches_two() -> RunSpec {
@@ -2258,4 +2259,258 @@ fn an_unresolved_run_is_never_evidence() {
     assert_eq!(c.status, Status::Inferred);
     assert!(c.evidence.is_empty());
     assert!(c.not_evaluable.is_empty(), "an unresolved run is not asked");
+}
+
+// ── Dispatch ambiguity ───────────────────────────────────────────────────────
+
+/// The jump table's targets replaced by `targets`.
+fn jump_targets(w: &mut World, targets: &[u64]) {
+    w.code.tables[0].targets = Some(targets.iter().map(|t| Some(*t)).collect());
+}
+
+#[test]
+fn padding_targets_repeated_in_a_table_are_ambiguous_not_a_contradiction() {
+    // Indices 2.. all point at the same default handler 0x5020; the claim says
+    // two entries. A dispatch to the handler cannot be told from padding.
+    let mut w = table_count(2);
+    jump_targets(&mut w, &[0x5000, 0x5010, 0x5020, 0x5020, 0x5020]);
+    let run = run("r1")
+        .executes(&[ENEMY_FIRE], 10)
+        .edge(0x2004, 0x5010, 100)
+        .edge(0x2004, 0x5020, 101);
+    let s = w.snapshot(&[run]);
+    let c = claim(&s, "survey.jump-count");
+    assert_ne!(c.status, Status::Contradicted, "{:?}", c.evidence);
+    assert!(counted(c, Effect::Contradicts).is_empty());
+    assert!(
+        has_review(&s, "ambiguous-index", "TBL_9000"),
+        "{:?}",
+        s.review
+    );
+    let d = s.dispatch.iter().find(|d| d.name == "TBL_9000").unwrap();
+    assert_eq!(d.observed, vec![1], "only the unique target counts");
+    assert_eq!(d.highest, Some(1));
+    assert_eq!(d.ambiguous, vec![2, 3, 4]);
+    assert!(
+        d.per_run.iter().all(|r| r.highest <= 1),
+        "an ambiguous index is not part of the per-run highest: {:?}",
+        d.per_run
+    );
+}
+
+#[test]
+fn a_target_that_is_also_called_directly_is_ambiguous_not_a_contradiction() {
+    // 0x5030 (index 3) is dispatched to by the reader and also entered from
+    // `bomb`, which does not read the table.
+    let w = table_count(3);
+    let run = run("r1")
+        .executes(&[ENEMY_FIRE, BOMB], 10)
+        .edge(0x2004, 0x5030, 100)
+        .edge(0x3004, 0x5030, 101);
+    let s = w.snapshot(&[run]);
+    let c = claim(&s, "survey.jump-count");
+    assert_ne!(c.status, Status::Contradicted, "{:?}", c.evidence);
+    assert!(
+        has_review(&s, "ambiguous-index", "TBL_9000"),
+        "{:?}",
+        s.review
+    );
+    let d = s.dispatch.iter().find(|d| d.name == "TBL_9000").unwrap();
+    assert!(d.observed.is_empty());
+    assert_eq!(d.highest, None);
+    assert_eq!(d.ambiguous, vec![3]);
+}
+
+#[test]
+fn a_unique_target_dispatched_from_a_reader_alongside_an_ambiguous_one_still_counts() {
+    let w = table_count(3);
+    let run = run("r1")
+        .executes(&[ENEMY_FIRE, BOMB], 10)
+        .edge(0x2004, 0x5000, 100)
+        .edge(0x2004, 0x5030, 101)
+        .edge(0x3004, 0x5030, 102);
+    let s = w.snapshot(&[run]);
+    let d = s.dispatch.iter().find(|d| d.name == "TBL_9000").unwrap();
+    assert_eq!(d.observed, vec![0]);
+    assert_eq!(d.ambiguous, vec![3]);
+}
+
+#[test]
+fn a_table_with_no_ambiguity_has_no_ambiguous_index_review_item() {
+    let s = table_count(4).snapshot(&[dispatching("r1", &[0, 1])]);
+    assert!(
+        !s.review.iter().any(|r| r.kind == "ambiguous-index"),
+        "{:?}",
+        s.review
+    );
+}
+
+// ── Reasons file: owner and evidence ─────────────────────────────────────────
+
+fn reasons_error(item: Value) -> ClaimsError {
+    parse_reasons(reasons(vec![item]).to_string().as_bytes(), "reasons.json").unwrap_err()
+}
+
+#[test]
+fn a_waiver_without_an_owner_is_refused() {
+    let e = reasons_error(
+        json!({"target": "0x002560", "kind": "block", "basis": "waiver",
+                                 "reason": "accepted"}),
+    );
+    assert_eq!(e.path, "$.reasons[0].by", "{e}");
+    let text = e.to_string();
+    assert!(text.starts_with("reasons.json: "), "{text}");
+    assert!(text.contains("0x002560"), "{text}");
+}
+
+#[test]
+fn a_shown_reason_without_evidence_is_refused() {
+    let e = reasons_error(
+        json!({"target": "0x002580", "kind": "block", "basis": "shown",
+                                 "reason": "flag never set"}),
+    );
+    assert_eq!(e.path, "$.reasons[0].evidence", "{e}");
+    let text = e.to_string();
+    assert!(text.starts_with("reasons.json: "), "{text}");
+    assert!(text.contains("0x002580"), "{text}");
+}
+
+#[test]
+fn an_inferred_reason_needs_neither_owner_nor_evidence() {
+    let r = parse_reasons(
+        reasons(vec![
+            json!({"target": "0x00a000", "kind": "routine", "basis": "inferred",
+                            "reason": "only called from the debug entry"}),
+        ])
+        .to_string()
+        .as_bytes(),
+        "reasons.json",
+    )
+    .unwrap();
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn a_waiver_with_an_owner_and_a_shown_reason_with_evidence_are_accepted() {
+    let r = parse_reasons(
+        reasons(vec![
+            json!({"target": "0x002560", "kind": "block", "basis": "waiver",
+                   "reason": "accepted", "by": "owner"}),
+            json!({"target": "0x002580", "kind": "block", "basis": "shown",
+                   "reason": "flag never set", "evidence": "capture notes"}),
+        ])
+        .to_string()
+        .as_bytes(),
+        "reasons.json",
+    )
+    .unwrap();
+    assert_eq!(r.len(), 2);
+}
+
+// ── Headline: which reasons move a routine to unreached ──────────────────────
+
+/// `weapon` (player-facing) is never reached; only `enemy_fire` runs.
+fn weapon_static_only(reason_item: Value) -> Snapshot {
+    reasons_world(reasons(vec![reason_item])).snapshot(&[run("r1").executes(&[ENEMY_FIRE], 10)])
+}
+
+#[test]
+fn an_inferred_reason_leaves_a_player_facing_static_only_routine_static_only() {
+    let s = weapon_static_only(reason("0x001000", "routine", "inferred", "probably dead"));
+    let weapon = s.routine_at(WEAPON).unwrap();
+    assert!(weapon.player_facing);
+    assert!(!weapon.reached);
+    assert!(
+        !weapon.unreached,
+        "inferred is not enough for player-facing code"
+    );
+    let text = report::report_text(&s, None, None);
+    assert_eq!(
+        listed_under(&text, "0x001000-0x00101f"),
+        Some("needs a reason"),
+        "{text}"
+    );
+    assert_eq!(
+        item_ids(
+            &expand(&s, "blocks.needs-reason", &ExpandOptions::default()),
+            "start"
+        ),
+        vec!["0x001000", "0x00100a", "0x001014"]
+    );
+    let v = expand(&s, "routines.unreached", &ExpandOptions::default());
+    assert!(!item_ids(&v, "name").contains(&"weapon".to_string()), "{v}");
+}
+
+#[test]
+fn a_shown_or_waiver_reason_makes_a_player_facing_static_only_routine_unreached() {
+    for basis in ["shown", "waiver"] {
+        let s = weapon_static_only(reason("0x001000", "routine", basis, "dead code"));
+        assert!(s.routine_at(WEAPON).unwrap().unreached, "{basis}");
+        let v = expand(&s, "routines.unreached", &ExpandOptions::default());
+        assert!(
+            item_ids(&v, "name").contains(&"weapon".to_string()),
+            "{basis}: {v}"
+        );
+    }
+}
+
+#[test]
+fn an_inferred_reason_makes_a_non_player_facing_static_only_routine_unreached() {
+    let s = weapon_static_only(reason("0x003000", "routine", "inferred", "left over"));
+    let bomb = s.routine_at(BOMB).unwrap();
+    assert!(!bomb.player_facing);
+    assert!(bomb.unreached);
+}
+
+// ── final_status: a supporting record must carry a hash and frames ───────────
+
+fn record(effect: Effect, sha256: &str, first: u64, last: u64) -> EvidenceRecord {
+    EvidenceRecord {
+        effect,
+        perturbed: false,
+        run: "r1".into(),
+        first,
+        last,
+        file: "coverage.jsonl".into(),
+        sha256: sha256.into(),
+        states: vec![],
+        detail: "x".into(),
+    }
+}
+
+#[test]
+fn a_supporting_record_without_a_hash_or_with_bad_frames_does_not_verify() {
+    let hash = "ab".repeat(32);
+    for (why, rec) in [
+        ("empty sha256", record(Effect::Supports, "", 5, 9)),
+        ("first is 0", record(Effect::Supports, &hash, 0, 9)),
+        ("last before first", record(Effect::Supports, &hash, 9, 5)),
+    ] {
+        assert_eq!(
+            status::final_status(Status::Inferred, &[rec]),
+            Status::Inferred,
+            "{why}"
+        );
+    }
+    assert_eq!(
+        status::final_status(Status::Open, &[record(Effect::Supports, "", 5, 9)]),
+        Status::Open
+    );
+}
+
+#[test]
+fn a_well_formed_supporting_record_verifies() {
+    let hash = "ab".repeat(32);
+    assert_eq!(
+        status::final_status(Status::Inferred, &[record(Effect::Supports, &hash, 1, 1)]),
+        Status::Verified
+    );
+}
+
+#[test]
+fn a_contradicting_record_contradicts_even_without_a_hash_or_frames() {
+    assert_eq!(
+        status::final_status(Status::Inferred, &[record(Effect::Contradicts, "", 0, 0)]),
+        Status::Contradicted
+    );
 }

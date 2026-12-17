@@ -178,7 +178,12 @@ and computes a snapshot. Everything is deterministic: sorted collections, no tim
 
 For each code table (`code-pointers`, `code-offsets`, `branch`) with `targets`, index i is
 **observed** when an edge `from -> targets[i]` exists whose `from` lies in a routine listed in
-the table's `readers`. The snapshot keeps the observed indices and the highest one.
+the table's `readers` **and** the index is unambiguous: its target appears only once in the
+table, and the routine at that target is not also entered from code that does not read the
+table (a direct call). An index whose target repeats (padding, a default handler), or whose
+target is also entered directly, is **ambiguous**: it is never counted as observed, never
+raises a contradiction, and is a review item (`ambiguous-index`). The snapshot keeps the observed
+indices, the highest one and the ambiguous indices.
 
 ### Topics
 
@@ -235,12 +240,38 @@ snapshot stores nothing.
 
 ### Cost and input checks
 
-Every listed run file is verified by sha256 on every build. The four data files are read whole,
-hashed, and parsed from those same bytes; other listed files are hashed by streaming. The parsed
-data of each run is stored in the database (`kb_run_cache`, migration 022) under the sha256 of
-its four data files, so a rebuild parses only runs whose data files changed: adding one run
-parses only that run, even in a new process. `kb build` prints `parsed N runs`. Stored data no
-registered run uses any more is dropped after each build. A block or
+Every listed run file is verified against `run.json` on every build. A file is hashed (sha256)
+unless the parse cache holds a record of it with the same size and modification time, in which
+case the recorded hash stands and the file is not read. The four data files are read whole,
+hashed, and parsed from those same bytes; other listed files are hashed by streaming.
+
+The cache (`kb_run_cache`, migration 022) holds one row per registered run: the key of its
+data files' hashes, a (size, mtime, hash) record per listed file, and the run's parsed data
+in a compact fixed-width binary form (`kb/run_codec.rs`). A rebuild with unchanged runs
+therefore reads no run data and parses nothing; adding one run parses only that run, even in a
+new process. `kb build` prints `parsed N runs`.
+
+*Why binary and not JSON, and why the whole run.* Measured on a synthetic run of 114 MB (1M
+coverage rows, 1M edges, release build): hashing the files 0.93 s, parsing the JSON lines
+1.07 s, deserializing the same data from a JSON cache body 0.71 s. Re-hashing plus JSON
+deserializing (1.6 s) was not clearly cheaper than parsing (2.0 s) and stored 104 MB. The
+binary body is about 60 MB and decodes at memory speed, and the size/mtime record removes the
+hashing. The join and the checks read individual coverage rows and edges (hidden code is per
+pc, checks name arbitrary pcs), so per-block aggregates would not serve them; the whole parsed
+run is kept instead.
+
+*Why trusting size and mtime is safe.* A file is trusted only when its size and mtime equal
+the recorded ones, the recorded hash equals the one `run.json` lists, and its mtime was at
+least 2 seconds older than the moment it was hashed (git's "racily clean" rule), so a later
+write in the same clock tick cannot hide. A run whose files were rewritten with the same size,
+the same mtime and different bytes, by a tool that restores mtimes, would be missed: the
+same limit as `make` or `git status`. `calli kb runs remove` drops the run's cache row, so
+removing and re-adding a run forces a full read and hash of its files.
+
+A run whose encoded data is over 256 MiB is not cached: `kb build` prints
+`warning: run <id> not cached: ...` and the run is read and parsed in full on every build.
+Cache rows are pruned after each build to the registered runs only, so a run that is registered
+but temporarily unresolved (its folder is away) keeps its row. A block or
 fill run that ends before it starts, or a table whose `width * count` overflows, fails the build
 with a message; a fill byte over 255 fails bundle loading.
 
@@ -451,7 +482,10 @@ entity name resolves by canonical name or alias, or as an entity id.
 
 ### Checks
 
-Each check reads some variables (below); `depends_on` adds more. Checks are evaluated per
+Each check reads some variables (below); `depends_on` adds more. **List `depends_on` for every variable a poke could disturb**:
+perturbation goes by the declared variables (the check's own plus `depends_on`) and by pokes
+that overlap them, so a variable the claim relies on but does not declare cannot make a poked
+run's observation perturbed. Checks are evaluated per
 resolved run. A run that does not watch a variable the check needs is **not evaluable** for it
 (the claim lists the run and why).
 
@@ -537,8 +571,13 @@ claims-file claim whose `about` names it; else `inferred` when it has an LLM pur
 - `kind` is `block` (the block starting at `target`) or `routine` (the routine at `target`;
   the reason covers all its blocks that have no block reason). `basis` is `shown`, `waiver` or
   `inferred`.
-- A static-only routine with any reason (for it or one of its blocks) moves from
-  "static-only" to **"unreached (with reason)"** in the headline.
+- A static-only routine with a reason (for it or one of its blocks) moves from "static-only" to
+  **"unreached (with reason)"** in the headline. The block rule applies to a **player-facing**
+  routine too: only a `shown` or `waiver` reason moves it; a routine with only `inferred`
+  reasons stays in "static-only, needs a reason". Elsewhere any basis moves it.
+- A `waiver` must carry `by` (its owner) and a `shown` reason must carry `evidence`. A reasons
+  file with either missing is refused, naming the file, the target and the field, e.g.
+  `reasons.json: 0x002560: $.reasons[0].by: a waiver must name its owner in `by``.
 - Static-only blocks in a **player-facing** routine need basis `shown` or `waiver`. Without one
   they are listed as **needs a reason**; `inferred` is not enough there. Outside player-facing
   routines any basis is enough.
@@ -564,6 +603,7 @@ it) makes it inferred; a run that executes that code verifies it.
 | `unanchored` | a claim whose `about` does not resolve |
 | `reason-for-running-code` | a reason whose target is reached |
 | `reason-target-unknown` | a reason whose target is not in the code map |
+| `ambiguous-index` | a table index dispatched to whose target repeats in the table or is also entered directly |
 
 Job 1's items (executed inside data, overlaps, entered mid-block, hidden inside routines) follow.
 
@@ -580,6 +620,19 @@ prints the fact (or claim) with its status, base status, check and evidence. Wit
 and a different status it prints `refused: <id> is <status>` and exits **3**. The MCP `fact`
 tool and `list_facts` accept `require_status` and return
 `{"refused": {"fact": ..., "status": ...}}` instead of the value.
+
+**A stale status never passes.** Each fact claim stores a hash of its fact record in the
+snapshot. `kb fact`, `fact` and `list_facts` compare it with the fact as it is now, and check
+that the run folders behind a `verified` or `contradicted` status are still registered and
+resolve (`run.json` and the evidence file exist). A fact edited or retracted after the build,
+a fact added after it, or a missing run folder makes the status **`stale`**: it is refused
+under `--require` / `require_status` whatever the status asked for, and printed as
+`<id> is stale: <why>; stale build: rebuild`. JSON and MCP return `"status": "stale"` (with
+`reason` in a refusal; the recorded status stays in `build_status` and the reason in `stale`
+when the value is returned). Run `calli kb build` to clear it.
+
+A `verified` status always rests on an observation with a non-empty artifact hash and frames;
+a supporting record without them does not verify.
 
 ### Query surfaces
 

@@ -13,7 +13,9 @@ pub mod condition;
 pub mod config;
 pub mod coverage;
 pub mod evidence;
+pub mod fresh;
 pub mod report;
+pub mod run_codec;
 pub mod snapshot;
 pub mod status;
 

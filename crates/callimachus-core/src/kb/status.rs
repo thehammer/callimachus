@@ -61,12 +61,20 @@ pub fn claim_base(origin: &str, has_check: bool) -> Status {
     }
 }
 
+/// True when a record can back a `verified` status: it names the artifact by
+/// hash and has frames (counted from 1, `first <= last`).
+fn can_verify(e: &EvidenceRecord) -> bool {
+    !e.sha256.is_empty() && e.first >= 1 && e.last >= e.first
+}
+
 /// The final status from the base and the counted (unperturbed) records.
+/// Invariant: a verified status rests on a record with a non-empty artifact
+/// hash and frames; a supporting record without them verifies nothing.
 pub fn final_status(base: Status, evidence: &[EvidenceRecord]) -> Status {
     let counted = || evidence.iter().filter(|e| !e.perturbed);
     if counted().any(|e| e.effect == Effect::Contradicts) {
         Status::Contradicted
-    } else if counted().any(|e| e.effect == Effect::Supports) {
+    } else if counted().any(|e| e.effect == Effect::Supports && can_verify(e)) {
         Status::Verified
     } else {
         base
@@ -159,6 +167,7 @@ fn fact_pending(f: &FactInput, input: &ClaimsInput, mask: Option<u64>) -> Pendin
             file,
             topic: fact.topic.clone(),
             text: fact.summary.clone(),
+            fact_hash: Some(super::fresh::fact_hash(fact, &f.anchors)),
             confidence: Some(fact.confidence.clone()),
             anchors: f.anchors.clone(),
             addresses: fact
@@ -209,6 +218,7 @@ fn claim_pending(
             file: Some(c.file.clone()),
             topic: c.topic.clone(),
             text: c.text.clone(),
+            fact_hash: None,
             confidence: None,
             anchors: anchors.into_iter().collect(),
             addresses: c
@@ -502,6 +512,21 @@ pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
     }
     claims.sort_by(|a, b| a.id.cmp(&b.id));
 
+    for d in s.dispatch.iter().filter(|d| !d.ambiguous.is_empty()) {
+        review.push(ReviewItem {
+            kind: "ambiguous-index".into(),
+            subject: d.name.clone(),
+            detail: format!(
+                "ambiguous index {} of {}: its target repeats in the table or is also entered directly; not counted as observed",
+                d.ambiguous
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                d.name
+            ),
+        });
+    }
     routine_statuses(s, &claims, input.llm);
     apply_reasons(s, input.reasons, &mut review);
 
@@ -628,8 +653,14 @@ fn apply_reasons(s: &mut Snapshot, reasons: &[Reason], review: &mut Vec<ReviewIt
             }
         }
     }
+    // The same "enough reason" rule as for blocks: a player-facing routine
+    // needs a `shown` or `waiver` reason; an inferred one alone leaves it
+    // static-only, needing a reason.
     for r in &mut s.routines {
-        r.unreached = !r.reached && !r.reasons.is_empty();
+        r.unreached = !r.reached
+            && r.reasons
+                .iter()
+                .any(|g| !r.player_facing || g.basis == "shown" || g.basis == "waiver");
     }
 }
 

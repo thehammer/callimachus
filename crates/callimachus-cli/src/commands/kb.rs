@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use callimachus_core::kb::{build, report};
+use callimachus_core::kb::{build, fresh, report};
 use callimachus_core::storage::StorageBackend;
 use clap::Subcommand;
 
@@ -158,26 +158,38 @@ pub fn fact_cmd(
     let claim = callimachus_core::kb::report::find_claim(&s, fact).with_context(|| {
         format!("no fact or claim {fact:?} in the latest knowledge-base build of {corpus_id:?}")
     })?;
+    let stale = fresh::staleness(db, corpus_id, &s)?;
+    let (shown, reason) = stale.shown(claim);
     if let Some(r) = required
-        && claim.status != r
+        && fresh::ShownStatus::from(r) != shown
     {
-        let text = if json {
-            format!(
+        let text = match (json, reason) {
+            (true, Some(reason)) => format!(
                 "{}\n",
-                serde_json::json!({"refused": {"fact": claim.id, "status": claim.status}})
-            )
-        } else {
-            format!("refused: {} is {}\n", claim.id, claim.status)
+                serde_json::json!({"refused": {"fact": claim.id, "status": shown,
+                    "reason": fresh::stale_line(&claim.id, reason)}})
+            ),
+            (true, None) => format!(
+                "{}\n",
+                serde_json::json!({"refused": {"fact": claim.id, "status": shown}})
+            ),
+            (false, Some(reason)) => {
+                format!("refused: {}\n", fresh::stale_line(&claim.id, reason))
+            }
+            (false, None) => format!("refused: {} is {}\n", claim.id, shown),
         };
         return Ok((text, REFUSED_EXIT));
     }
     let text = if json {
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&report::claim_json(claim))?
+            serde_json::to_string_pretty(&report::claim_json_shown(claim, &s, shown, reason))?
         )
     } else {
         let mut t = report::claim_text(claim, "");
+        if let Some(reason) = reason {
+            t.push_str(&format!("  {}\n", fresh::stale_line(&claim.id, reason)));
+        }
         t.push_str(&format!(
             "  status {} (base {}); origin {}{}\n",
             claim.status,
@@ -249,6 +261,9 @@ pub fn build_cmd(db: &dyn StorageBackend, corpus_id: &str, config: &Path) -> Res
         outcome.parsed_runs,
         if outcome.parsed_runs == 1 { "" } else { "s" }
     ));
+    for u in &outcome.uncached {
+        out.push_str(&format!("warning: {u}\n"));
+    }
     for w in &outcome.snapshot.warnings {
         out.push_str(&format!("warning: {w}\n"));
     }

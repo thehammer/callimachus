@@ -200,6 +200,10 @@ pub struct DispatchObservation {
     pub observed: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highest: Option<u32>,
+    /// Indices a reader may have dispatched to, but whose target repeats in
+    /// the table or is also entered directly: never counted as observed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous: Vec<u32>,
     /// Per resolved run that dispatched through the table: its highest index
     /// and the first frame it dispatched to that index.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -432,6 +436,9 @@ pub struct ClaimEntry {
     pub topic: Option<String>,
     /// The fact's summary or the claim's text.
     pub text: String,
+    /// Hash of the fact record at the build (facts only); see `kb::fresh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact_hash: Option<String>,
     /// The fact's confidence label (facts only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<String>,
@@ -501,7 +508,7 @@ pub struct GivenReason {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ReviewItem {
     /// `confirmed-no-observation`, `table-count-below`, `not-evaluable`,
-    /// `no-observation`, `perturbed-only`, `unanchored`, `reason-for-running-code`
+    /// `no-observation`, `perturbed-only`, `ambiguous-index`, `unanchored`, `reason-for-running-code`
     /// or `reason-target-unknown`.
     pub kind: String,
     /// The claim id or address the item is about.

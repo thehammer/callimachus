@@ -685,12 +685,13 @@ fn external_claims<'a>(s: &'a Snapshot, topic: Option<&'a str>) -> Vec<&'a Claim
 }
 
 /// Review kinds in report order, with their labels.
-const REVIEW_KINDS: [(&str, &str); 8] = [
+const REVIEW_KINDS: [(&str, &str); 9] = [
     (
         "confirmed-no-observation",
         "confirmed without a resolving observation",
     ),
     ("table-count-below", "table counts below the claim"),
+    ("ambiguous-index", "ambiguous table indices"),
     ("not-evaluable", "checks not evaluable in any run"),
     ("no-observation", "checks with no observation"),
     ("perturbed-only", "perturbed-only claims"),
@@ -1193,6 +1194,24 @@ pub fn find_claim<'a>(s: &'a Snapshot, id_or_address: &str) -> Option<&'a ClaimE
 /// A claim as JSON, with its status and evidence.
 pub fn claim_json(c: &ClaimEntry) -> Value {
     serde_json::to_value(c).unwrap_or(Value::Null)
+}
+
+/// A claim as JSON as served to a caller: when its status is stale, `status`
+/// says so, `build_status` keeps the recorded one and `stale` says why.
+pub fn claim_json_shown(
+    c: &ClaimEntry,
+    s: &Snapshot,
+    shown: super::fresh::ShownStatus,
+    stale: Option<&str>,
+) -> Value {
+    let mut v = claim_json(c);
+    v["build"] = json!(s.build_id());
+    if let Some(reason) = stale {
+        v["build_status"] = json!(c.status);
+        v["status"] = json!(shown);
+        v["stale"] = json!(super::fresh::stale_line(&c.id, reason));
+    }
+    v
 }
 
 /// A routine's status line as JSON.

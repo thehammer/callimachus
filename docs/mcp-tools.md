@@ -1075,14 +1075,21 @@ status: `{"refused": {"fact": "routine.weapon", "status": "inferred"}}`. CLI equ
 `calli kb fact <corpus> <id | address> [--require verified] [--json]` (prints
 `refused: <id> is <status>` and exits 3).
 
+A status the facts or run folders have moved past is **`stale`** (the fact was edited,
+retracted or added after the build, or an evidence run no longer resolves). It is refused
+under any `require_status`: `{"refused": {"fact": id, "status": "stale", "reason": "<id> is
+stale: <why>; stale build: rebuild"}}`. Without `require_status` the value has
+`"status": "stale"`, `build_status` (the recorded status) and `stale` (the reason).
+
 ---
 
 ### `list_facts`
 
 The current facts with their anchors and, with a knowledge-base build, each fact's `status` and
 `observations`. Filters: `kind`, `topic`. With `require_status`, each fact whose status differs
-is returned as `{"refused": {"fact": id, "status": s}}` instead of its value; without a build
-that is a `no_build` error.
+is returned as `{"refused": {"fact": id, "status": s}}` instead of its value (`s` is `stale`,
+with a `reason`, when the build no longer matches the fact; listed facts then carry `status:
+"stale"` and `stale`); without a build that is a `no_build` error.
 
 ---
 

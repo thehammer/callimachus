@@ -88,7 +88,11 @@ impl FactItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefusedFact {
     pub fact: String,
-    pub status: crate::kb::Status,
+    /// The fact's status, or `stale` when the build no longer matches.
+    pub status: crate::kb::fresh::ShownStatus,
+    /// For a stale status: why, and that a rebuild is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +102,10 @@ pub struct ListedFact {
     pub anchors: Vec<String>,
     /// Status in the latest knowledge-base build (`None` without a build).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<crate::kb::Status>,
+    pub status: Option<crate::kb::fresh::ShownStatus>,
+    /// Why the status is `stale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<crate::kb::snapshot::EvidenceRecord>,
 }

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
@@ -13,13 +13,14 @@ use crate::corrections::CorrectionsEngine;
 use crate::corrections::address::mask_from_config;
 use crate::error::{CalError, Result};
 use crate::storage::StorageBackend;
+use crate::storage::kb_store::KbRunCacheRow;
 
 use super::checks::CheckContext;
 use super::claims::{ClaimSet, ClaimsContext, Reason, parse_reasons};
 use super::code_map::CodeMap;
 use super::config::KbConfig;
 use super::coverage::{FactInput, JoinInput, RunInput, StaticEdge, join};
-use super::evidence::{RunData, RunDataCache, load_run_with, read_run_id};
+use super::evidence::{CachedRun, RunDataCache, load_run_with, read_run_id};
 use super::snapshot::Snapshot;
 use super::status::{ClaimsInput, LlmArtifacts, apply};
 
@@ -37,39 +38,62 @@ pub struct BuildOutcome {
     /// Runs whose data files were parsed by this build; the others came from
     /// the parsed-run cache (keyed by their file hashes).
     pub parsed_runs: usize,
+    /// Runs whose parsed data could not be cached, with why (reported in the
+    /// build output).
+    pub uncached: Vec<String>,
 }
 
-/// Parsed run data persisted in the store, keyed by the data files' sha256.
+/// Largest encoded run data stored in the cache. A bigger run is not cached
+/// and is read and parsed in full on every build (the build output says so).
+pub const MAX_CACHE_BODY: usize = 256 * 1024 * 1024;
+
+/// Parsed run data persisted in the store, one row per registered run.
 struct StoreCache<'a> {
     db: &'a dyn StorageBackend,
     corpus_id: &'a str,
-    /// Keys looked up by this build (kept; the rest are pruned).
-    used: Mutex<Vec<String>>,
+    /// Runs that could not be cached, with why.
+    uncached: Mutex<Vec<String>>,
 }
 
 impl RunDataCache for StoreCache<'_> {
-    fn get(&self, key: &str) -> Option<Arc<RunData>> {
-        self.used.lock().ok()?.push(key.to_string());
-        let body = self.db.kb_run_cache_get(self.corpus_id, key).ok()??;
-        serde_json::from_str(&body).ok().map(Arc::new)
+    fn get(&self, run_id: &str) -> Option<CachedRun> {
+        let row = self.db.kb_run_cache_get(self.corpus_id, run_id).ok()??;
+        Some(CachedRun {
+            key: row.data_key,
+            stats: serde_json::from_str(&row.stats).ok()?,
+            body: row.body,
+        })
     }
 
-    fn put(&self, key: &str, data: &Arc<RunData>) {
-        let stored = serde_json::to_string(data.as_ref())
-            .map_err(|e| e.to_string())
-            .and_then(|body| {
-                self.db
-                    .kb_run_cache_put(self.corpus_id, key, &body)
-                    .map_err(|e| e.to_string())
-            });
-        if let Err(e) = stored {
-            tracing::warn!("kb: could not store parsed run data: {e}");
+    fn put(&self, run_id: &str, entry: &CachedRun) -> std::result::Result<(), String> {
+        let fail = |why: String| {
+            tracing::warn!("kb: run {run_id} not cached: {why}");
+            if let Ok(mut u) = self.uncached.lock() {
+                u.push(format!("run {run_id} not cached: {why}"));
+            }
+            Err(why)
+        };
+        if entry.body.len() > MAX_CACHE_BODY {
+            return fail(format!(
+                "its parsed data is {} bytes, over the {MAX_CACHE_BODY} byte limit; it is read and parsed in full on every build",
+                entry.body.len()
+            ));
+        }
+        let stats = serde_json::to_string(&entry.stats).map_err(|e| e.to_string())?;
+        let row = KbRunCacheRow {
+            data_key: entry.key.clone(),
+            stats,
+            body: entry.body.clone(),
+        };
+        match self.db.kb_run_cache_put(self.corpus_id, run_id, &row) {
+            Ok(()) => Ok(()),
+            Err(e) => fail(e.to_string()),
         }
     }
 }
 
 /// The corpus's evidence root (`evidence_root` in the corpus config), when set.
-fn evidence_root(config: &serde_json::Value) -> Option<std::path::PathBuf> {
+pub(crate) fn evidence_root(config: &serde_json::Value) -> Option<std::path::PathBuf> {
     config
         .get("evidence_root")
         .and_then(|v| v.as_str())
@@ -507,13 +531,19 @@ pub fn build(
     let cache = StoreCache {
         db,
         corpus_id,
-        used: Mutex::new(Vec::new()),
+        uncached: Mutex::new(Vec::new()),
     };
     let (snapshot, parsed_runs) =
         compute_with(db, corpus_id, code, config_bytes, config_file, &cache)?;
-    // Keep only the parsed data of the runs this build looked up.
-    let keep: Vec<String> = cache.used.lock().map(|u| u.clone()).unwrap_or_default();
+    // Keep the cache of every registered run, resolved or not: a run whose
+    // folder is only temporarily unavailable keeps its row.
+    let keep: Vec<String> = db
+        .kb_run_list(corpus_id)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     db.kb_run_cache_retain(corpus_id, &keep)?;
+    let uncached = cache.uncached.lock().map(|u| u.clone()).unwrap_or_default();
     let body = serde_json::to_string(&snapshot)?;
     let latest = db.kb_snapshot_latest(corpus_id, 1)?.into_iter().next();
     if let Some(row) = &latest
@@ -524,6 +554,7 @@ pub fn build(
             snapshot,
             stored: false,
             parsed_runs,
+            uncached,
         });
     }
     db.kb_snapshot_put(corpus_id, &snapshot.input_digest, &body)?;
@@ -536,6 +567,7 @@ pub fn build(
         previous,
         stored: true,
         parsed_runs,
+        uncached,
     })
 }
 

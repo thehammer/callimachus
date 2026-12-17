@@ -654,10 +654,19 @@ pub trait StorageBackend: Send + Sync {
     fn kb_snapshot_latest(&self, corpus_id: &str, limit: usize) -> Result<Vec<KbSnapshotRow>>;
     /// The newest snapshot's `(seq, input digest)`, without its body.
     fn kb_snapshot_head(&self, corpus_id: &str) -> Result<Option<(i64, String)>>;
-    /// Cached parsed run data stored under a key of data-file hashes.
-    fn kb_run_cache_get(&self, corpus_id: &str, key: &str) -> Result<Option<String>>;
-    /// Store parsed run data under a key of data-file hashes.
-    fn kb_run_cache_put(&self, corpus_id: &str, key: &str, body: &str) -> Result<()>;
-    /// Drop cached run data whose key is not in `keep`; returns the rows removed.
+    /// A run's parse-cache row.
+    fn kb_run_cache_get(
+        &self,
+        corpus_id: &str,
+        run_id: &str,
+    ) -> Result<Option<super::kb_store::KbRunCacheRow>>;
+    /// Store a run's parse-cache row.
+    fn kb_run_cache_put(
+        &self,
+        corpus_id: &str,
+        run_id: &str,
+        row: &super::kb_store::KbRunCacheRow,
+    ) -> Result<()>;
+    /// Drop cache rows of runs not in `keep`; returns the rows removed.
     fn kb_run_cache_retain(&self, corpus_id: &str, keep: &[String]) -> Result<usize>;
 }

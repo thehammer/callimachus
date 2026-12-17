@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::run_codec;
+
 pub const RUN_FORMAT: u64 = 1;
 pub const RUN_KIND: &str = "coverage-run";
 
@@ -119,21 +121,62 @@ pub struct RunData {
     pub edges: Vec<EdgeRow>,
 }
 
-/// Parsed run data by the sha256 of the run's data files, so a rebuild parses
-/// only runs whose files changed. See [`run_data_key`].
-pub trait RunDataCache {
-    fn get(&self, key: &str) -> Option<Arc<RunData>>;
-    fn put(&self, key: &str, data: &Arc<RunData>);
+/// What the parse cache remembers of one listed file when it was last hashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStat {
+    pub size: u64,
+    /// Modification time, nanoseconds since the epoch.
+    pub mtime_ns: u64,
+    pub sha256: String,
+    /// When the file was hashed, nanoseconds since the epoch.
+    pub hashed_at_ns: u64,
 }
 
-/// A cache that holds nothing: every run is parsed.
+/// A file modified less than this long before it was hashed is not trusted
+/// by size and mtime alone: a later write in the same clock tick would leave
+/// both unchanged (git's "racily clean" rule).
+pub const RACY_NS: u64 = 2_000_000_000;
+
+/// One run's cache entry: the key of its data files' hashes, the stat of every
+/// listed file and the encoded parsed data ([`run_codec`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedRun {
+    pub key: String,
+    pub stats: BTreeMap<String, FileStat>,
+    pub body: Vec<u8>,
+}
+
+/// Parsed run data per run id, so a rebuild parses only runs whose files
+/// changed and re-reads only files whose size or mtime changed.
+pub trait RunDataCache {
+    fn get(&self, run_id: &str) -> Option<CachedRun>;
+    /// Store an entry; `Err` says why it was not stored.
+    fn put(&self, run_id: &str, entry: &CachedRun) -> Result<(), String>;
+}
+
+/// A cache that holds nothing: every run is read and parsed.
 pub struct NoCache;
 
 impl RunDataCache for NoCache {
-    fn get(&self, _key: &str) -> Option<Arc<RunData>> {
+    fn get(&self, _run_id: &str) -> Option<CachedRun> {
         None
     }
-    fn put(&self, _key: &str, _data: &Arc<RunData>) {}
+    fn put(&self, _run_id: &str, _entry: &CachedRun) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+fn mtime_ns(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// The cache key of a run's data: the sha256 of its four data files.
@@ -266,10 +309,15 @@ pub fn load_run_with(
             return Err(format!("missing: {name}"));
         }
     }
-    // Verify every listed file, in name order. The four data files are read
-    // whole and kept, so parsing uses exactly the bytes that were hashed;
-    // other listed files are hashed by streaming.
+    // Verify every listed file, in name order. A file whose size and mtime
+    // match what the cache recorded when it was last hashed (and that was
+    // already settled then, see `RACY_NS`) keeps that hash without being
+    // read. Otherwise the four data files are read whole and kept, so parsing
+    // uses exactly the bytes that were hashed, and other listed files are
+    // hashed by streaming.
+    let cached = cache.get(&id);
     let mut files = BTreeMap::new();
+    let mut stats = BTreeMap::new();
     let mut contents: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     for (name, entry) in listed {
         if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
@@ -281,18 +329,46 @@ pub fn load_run_with(
             return Err(malformed(&format!("bad `files` entry for {name}")));
         };
         let path = dir.join(name);
-        let (len, digest) = match RUN_FILES.iter().find(|f| **f == name) {
-            Some(data_file) => {
-                let raw = std::fs::read(&path).map_err(|_| format!("missing: {name}"))?;
-                let digest = hex::encode(Sha256::digest(&raw));
-                let len = raw.len() as u64;
-                contents.insert(data_file, raw);
-                (len, digest)
+        let meta = std::fs::metadata(&path).map_err(|_| format!("missing: {name}"))?;
+        let (size, mtime_ns) = (meta.len(), mtime_ns(&meta));
+        let settled = cached
+            .as_ref()
+            .and_then(|c| c.stats.get(name))
+            .filter(|st| {
+                st.size == size
+                    && st.mtime_ns == mtime_ns
+                    && st.mtime_ns.saturating_add(RACY_NS) <= st.hashed_at_ns
+                    && st.sha256.eq_ignore_ascii_case(sha)
+            });
+        if let Some(st) = settled {
+            if size != bytes {
+                return Err(format!("hash mismatch: {name}"));
             }
-            None => hash_file(&path).map_err(|_| format!("missing: {name}"))?,
-        };
-        if len != bytes || !digest.eq_ignore_ascii_case(sha) {
-            return Err(format!("hash mismatch: {name}"));
+            stats.insert(name.clone(), st.clone());
+        } else {
+            let hashed_at_ns = now_ns();
+            let (len, digest) = match RUN_FILES.iter().find(|f| **f == name) {
+                Some(data_file) => {
+                    let raw = std::fs::read(&path).map_err(|_| format!("missing: {name}"))?;
+                    let digest = hex::encode(Sha256::digest(&raw));
+                    let len = raw.len() as u64;
+                    contents.insert(data_file, raw);
+                    (len, digest)
+                }
+                None => hash_file(&path).map_err(|_| format!("missing: {name}"))?,
+            };
+            if len != bytes || !digest.eq_ignore_ascii_case(sha) {
+                return Err(format!("hash mismatch: {name}"));
+            }
+            stats.insert(
+                name.clone(),
+                FileStat {
+                    size: len,
+                    mtime_ns,
+                    sha256: digest,
+                    hashed_at_ns,
+                },
+            );
         }
         files.insert(
             name.clone(),
@@ -303,11 +379,31 @@ pub fn load_run_with(
         );
     }
     let key = run_data_key(&files);
-    let (data, parsed) = match cache.get(&key) {
-        Some(hit) => (hit, false),
+    let hit = cached
+        .as_ref()
+        .filter(|c| c.key == key)
+        .and_then(|c| run_codec::decode(&c.body));
+    let (data, parsed) = match hit {
+        Some(d) => {
+            if cached.as_ref().is_some_and(|c| c.stats != stats) {
+                let body = cached.map(|c| c.body).unwrap_or_default();
+                let _ = cache.put(&id, &CachedRun { key, stats, body });
+            }
+            (Arc::new(d), false)
+        }
         None => {
+            // Files verified by stat alone were not read; parsing needs them.
+            for name in RUN_FILES {
+                if !contents.contains_key(name) {
+                    let raw =
+                        std::fs::read(dir.join(name)).map_err(|_| format!("missing: {name}"))?;
+                    contents.insert(name, raw);
+                }
+            }
             let data = Arc::new(parse_data(&contents)?);
-            cache.put(&key, &data);
+            let body = run_codec::encode(&data);
+            // A cache that cannot store the entry is reported by the cache.
+            let _ = cache.put(&id, &CachedRun { key, stats, body });
             (data, true)
         }
     };

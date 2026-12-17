@@ -954,4 +954,114 @@ mod claims {
             "the fact tool is listed"
         );
     }
+    // ── stale builds ─────────────────────────────────────────────────────────
+
+    /// Re-import the facts with `routine.weapon` edited (or retracted).
+    fn change_weapon(fx: &Indexed, retract: bool) {
+        let mut facts = vec![
+            json!({"id": "var.flow", "kind": "variable", "topic": "flow",
+            "summary": "Game flow",
+            "data": {"space": "wram", "address": "0xff0010", "size": 1},
+            "confidence": "confirmed", "evidence": ["test"]}),
+        ];
+        if !retract {
+            facts.push(
+                json!({"id": "routine.weapon", "kind": "routine", "topic": "weapons",
+                "summary": "Fires the weapon, twice",
+                "data": {"space": "rom", "address": "0x001000", "role": "fires"},
+                "confidence": "confirmed", "evidence": ["test"]}),
+            );
+        }
+        let p = fx.scratch.path().join("facts2.json");
+        std::fs::write(&p, json!({"format": 1, "facts": facts}).to_string()).unwrap();
+        import(fx.db.as_ref(), CORP, &[p], true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_refuses_a_fact_edited_after_the_build_with_exit_code_3() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(
+            text.starts_with("refused: routine.weapon is stale: "),
+            "{text}"
+        );
+        assert!(text.ends_with("; stale build: rebuild\n"), "{text}");
+
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), true);
+        assert_eq!(code, 3);
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v["refused"]["status"], "stale", "{v}");
+        assert!(
+            v["refused"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("stale build: rebuild")),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_fact_without_require_shows_a_stale_fact_as_stale_with_its_build_status() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        let (text, code) = fx.fact("routine.weapon", None, true);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v["status"], "stale", "{v}");
+        assert_eq!(v["build_status"], "verified", "{v}");
+        assert!(v["stale"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+        let (text, _) = fx.fact("routine.weapon", None, false);
+        assert!(text.contains("stale build: rebuild"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_refuses_a_fact_retracted_after_the_build() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, true);
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(
+            text.contains("is stale") && text.contains("retracted"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kb_fact_refuses_a_verified_fact_whose_run_folder_was_deleted() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        std::fs::remove_dir_all(fx.scratch.path().join("runs").join("r1")).unwrap();
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(text.contains("is stale") && text.contains("r1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_passes_again_after_a_rebuild_clears_the_stale_status() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        assert_eq!(fx.fact("routine.weapon", Some("verified"), false).1, 3);
+        build_cmd(fx.db.as_ref(), CORP, &fx.config()).unwrap();
+        assert_eq!(fx.fact("routine.weapon", Some("verified"), false).1, 0);
+    }
+
+    #[tokio::test]
+    async fn mcp_list_facts_refuses_a_stale_fact_with_status_stale() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        change_weapon(&fx, false);
+        let data = call(
+            &fx,
+            "list_facts",
+            json!({"corpus_id": CORP, "require_status": "verified"}),
+        )
+        .await;
+        let items = data["facts"].as_array().unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|f| f["refused"]["fact"] == "routine.weapon"
+                    && f["refused"]["status"] == "stale"),
+            "{data}"
+        );
+    }
 }

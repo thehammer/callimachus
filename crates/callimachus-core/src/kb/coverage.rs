@@ -1088,6 +1088,11 @@ fn trace_edges(
         }
     }
     let mut dispatch_seen: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); code_tables.len()];
+    let mut dispatch_ambiguous: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); code_tables.len()];
+    // (table, index, target, run, first frame) of edges from a reader.
+    let mut reader_hits: Vec<(usize, u32, u64, &str, u64)> = Vec::new();
+    // (table, target) entered from code that does not read the table.
+    let mut directly_entered: BTreeSet<(usize, u64)> = BTreeSet::new();
     // Per table: run → (highest index, first frame it dispatched there).
     let mut dispatch_runs: Vec<BTreeMap<String, (u32, u64)>> =
         vec![BTreeMap::new(); code_tables.len()];
@@ -1138,16 +1143,35 @@ fn trace_edges(
             if let Some(hits) = dispatch_targets.get(&e.to) {
                 for &(ti, i) in hits {
                     if in_reader(ti, e.from) {
-                        dispatch_seen[ti].insert(i);
-                        let cur = dispatch_runs[ti]
-                            .entry(run.id.clone())
-                            .or_insert((i, e.first));
-                        if (i, std::cmp::Reverse(e.first)) > (cur.0, std::cmp::Reverse(cur.1)) {
-                            *cur = (i, e.first);
-                        }
+                        reader_hits.push((ti, i, e.to, run.id.as_str(), e.first));
+                    } else {
+                        // Entered by code that does not read the table: a
+                        // direct call to a routine that is also a table target.
+                        directly_entered.insert((ti, e.to));
                     }
                 }
             }
+        }
+    }
+    // An index is observed only when its target is unique in the table and
+    // the routine at that target is not also entered directly. Otherwise the
+    // entry cannot be told from padding or a direct call: an ambiguous index.
+    for (ti, i, target, run, frame) in reader_hits {
+        let repeats = dispatch_targets[&target]
+            .iter()
+            .filter(|(t, _)| *t == ti)
+            .count()
+            > 1;
+        if repeats || directly_entered.contains(&(ti, target)) {
+            dispatch_ambiguous[ti].insert(i);
+            continue;
+        }
+        dispatch_seen[ti].insert(i);
+        let cur = dispatch_runs[ti]
+            .entry(run.to_string())
+            .or_insert((i, frame));
+        if (i, std::cmp::Reverse(frame)) > (cur.0, std::cmp::Reverse(cur.1)) {
+            *cur = (i, frame);
         }
     }
     for (ri, m) in region_entries {
@@ -1161,12 +1185,14 @@ fn trace_edges(
         .iter()
         .zip(dispatch_seen)
         .zip(dispatch_runs)
-        .map(|((t, seen), runs)| DispatchObservation {
+        .zip(dispatch_ambiguous)
+        .map(|(((t, seen), runs), ambiguous)| DispatchObservation {
             address: t.address,
             name: t.name.clone(),
             count: t.targets.as_ref().map_or(0, |v| v.len() as u64),
             highest: seen.iter().next_back().copied(),
             observed: seen.into_iter().collect(),
+            ambiguous: ambiguous.into_iter().collect(),
             per_run: runs
                 .into_iter()
                 .map(|(run, (highest, frame))| DispatchRun {

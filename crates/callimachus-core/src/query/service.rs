@@ -2,6 +2,7 @@ use crate::corrections::CorrectionsEngine;
 use crate::corrections::address;
 use crate::corrections::layouts;
 use crate::corrections::types::EntityLinkKind;
+use crate::kb::fresh::ShownStatus;
 use crate::query::collection_service::EntityLinkIndex;
 use crate::query::search;
 use crate::query::types::*;
@@ -487,24 +488,31 @@ impl QueryService {
                         .is_none_or(|t| f.topic.as_ref() == Some(t))
                 })
                 .map(|(f, a)| {
-                    let (status, observations) = match &statuses {
-                        None => (None, vec![]),
+                    let (status, stale, observations) = match &statuses {
+                        None => (None, None, vec![]),
                         Some(m) => match m.get(&f.id) {
-                            Some((st, ev)) => (Some(*st), ev.clone()),
-                            None => (Some(crate::kb::status::fact_base(&f.confidence)), vec![]),
+                            Some(st) => (Some(st.status), st.stale.clone(), st.observations.clone()),
+                            // Imported after the build: nothing was checked.
+                            None => (
+                                Some(ShownStatus::Stale),
+                                Some("the fact was added after the build".to_string()),
+                                vec![],
+                            ),
                         },
                     };
                     match (required, status) {
-                        (Some(r), Some(st)) if r != st => FactItem::Refused {
+                        (Some(r), Some(st)) if ShownStatus::from(r) != st => FactItem::Refused {
                             refused: RefusedFact {
                                 fact: f.id.clone(),
                                 status: st,
+                                reason: stale.map(|r| crate::kb::fresh::stale_line(&f.id, &r)),
                             },
                         },
                         _ => FactItem::Listed(Box::new(ListedFact {
                             fact: f.clone(),
                             anchors: a.to_vec(),
                             status,
+                            stale,
                             observations,
                         })),
                     }

@@ -11,6 +11,7 @@ use crate::kb::build::STATIC_EDGE_KINDS;
 use crate::kb::condition::{Condition, INPUT_VAR};
 use crate::kb::config::ANY_STATE;
 use crate::kb::coverage::{block_stats, matching_states};
+use crate::kb::fresh::ShownStatus;
 use crate::kb::report::{self, ExpandOptions};
 use crate::kb::snapshot::{FirstSeen, Snapshot, fmt_addr};
 use crate::query::service::QueryService;
@@ -338,6 +339,15 @@ fn claimed_not_observed(s: &Snapshot, state: &Value, topic: Option<&str>) -> Vec
 }
 
 // ── Claims and statuses on the query surfaces ───────────────────────────────
+
+/// A fact's status in the latest build as served, with its evidence.
+#[derive(Debug, Clone)]
+pub struct FactStanding {
+    pub status: ShownStatus,
+    /// Why the status is stale (`status` is then `stale`).
+    pub stale: Option<String>,
+    pub observations: Vec<crate::kb::snapshot::EvidenceRecord>,
+}
 
 /// Sentence for routines that never ran in any resolved run.
 pub const NEVER_OBSERVED: &str = "never observed running";
@@ -690,18 +700,29 @@ impl QueryService {
         }))
     }
 
-    /// Statuses of facts from the latest build, by id (none without a build).
-    pub(crate) fn fact_statuses(
-        &self,
-        corpus_id: &str,
-    ) -> Option<BTreeMap<String, (Status, Vec<crate::kb::snapshot::EvidenceRecord>)>> {
+    /// Statuses of facts from the latest build, by id (none without a
+    /// build). A status the facts or run folders have moved past is `stale`.
+    pub(crate) fn fact_statuses(&self, corpus_id: &str) -> Option<BTreeMap<String, FactStanding>> {
         let loaded = self.kb_latest(corpus_id).ok().flatten()?;
+        let stale =
+            crate::kb::fresh::staleness(self.backend().as_ref(), corpus_id, &loaded.snapshot)
+                .ok()?;
         Some(
             loaded
                 .snapshot
                 .claims
                 .iter()
-                .map(|c| (c.id.clone(), (c.status, c.evidence.clone())))
+                .map(|c| {
+                    let (status, reason) = stale.shown(c);
+                    (
+                        c.id.clone(),
+                        FactStanding {
+                            status,
+                            stale: reason.map(str::to_string),
+                            observations: c.evidence.clone(),
+                        },
+                    )
+                })
                 .collect(),
         )
     }
@@ -728,15 +749,24 @@ impl QueryService {
         let Some(c) = report::find_claim(&loaded.snapshot, &input.fact) else {
             return ToolResult::not_found(None);
         };
+        let stale = match crate::kb::fresh::staleness(
+            self.backend().as_ref(),
+            &input.corpus_id,
+            &loaded.snapshot,
+        ) {
+            Ok(s) => s,
+            Err(e) => return ToolResult::error("internal_error", e.to_string(), false),
+        };
+        let (shown, reason) = stale.shown(c);
         match required {
-            Some(r) if r != c.status => {
-                ToolResult::ok(json!({"refused": {"fact": c.id, "status": c.status}}))
+            Some(r) if ShownStatus::from(r) != shown => {
+                let mut refused = json!({"fact": c.id, "status": shown});
+                if let Some(reason) = reason {
+                    refused["reason"] = json!(crate::kb::fresh::stale_line(&c.id, reason));
+                }
+                ToolResult::ok(json!({"refused": refused}))
             }
-            _ => {
-                let mut v = report::claim_json(c);
-                v["build"] = json!(loaded.snapshot.build_id());
-                ToolResult::ok(v)
-            }
+            _ => ToolResult::ok(report::claim_json_shown(c, &loaded.snapshot, shown, reason)),
         }
     }
 }

@@ -1,14 +1,19 @@
--- Migration 022: parsed evidence-run data, cached by the runs' file hashes.
+-- Migration 022: parsed evidence-run data, one cache row per registered run.
 --
--- A knowledge-base build verifies every run's files by sha256 on each build,
--- but parses a run's data files only when no parsed copy with the same file
--- hashes is stored here, so adding one run parses only that run. Rows whose
--- key no registered run has any more are pruned after each build.
+-- A knowledge-base build verifies every run's files on each build. The row
+-- holds the run's compact parsed data (`body`), the key of its data files'
+-- hashes, and per listed file the size, mtime and sha256 recorded when it was
+-- last hashed (`stats`, JSON): a file whose size and mtime still match is not
+-- read again. Rows of runs that are no longer registered are pruned after
+-- each build; a run that is registered but temporarily unresolved keeps its
+-- row.
 
 CREATE TABLE IF NOT EXISTS kb_run_cache (
     corpus_id TEXT NOT NULL,
+    run_id    TEXT NOT NULL,
     data_key  TEXT NOT NULL,
-    body      TEXT NOT NULL,
-    PRIMARY KEY (corpus_id, data_key),
+    stats     TEXT NOT NULL,
+    body      BLOB NOT NULL,
+    PRIMARY KEY (corpus_id, run_id),
     FOREIGN KEY (corpus_id) REFERENCES corpora(id) ON DELETE CASCADE
 );

@@ -407,6 +407,18 @@ pub fn parse_reasons(bytes: &[u8], file: &str) -> Result<Vec<Reason>, ClaimsErro
             .to_string();
         let by = opt_str(obj, "by").map_err(|e| bad(&format!("{path}.by"), e))?;
         let evidence = opt_str(obj, "evidence").map_err(|e| bad(&format!("{path}.evidence"), e))?;
+        if basis == "waiver" && by.is_none() {
+            return Err(bad(
+                &format!("{path}.by"),
+                "a waiver must name its owner in `by`".into(),
+            ));
+        }
+        if basis == "shown" && evidence.is_none() {
+            return Err(bad(
+                &format!("{path}.evidence"),
+                "a shown reason must cite its `evidence`".into(),
+            ));
+        }
         if !seen.insert((kind.clone(), target)) {
             return Err(bad(
                 &format!("{path}.target"),
