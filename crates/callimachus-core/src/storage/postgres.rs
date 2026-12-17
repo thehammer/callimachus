@@ -611,6 +611,15 @@ impl StorageBackend for PostgresBackend {
     fn kb_snapshot_head(&self, _corpus_id: &str) -> Result<Option<(i64, String)>> {
         Err(unimplemented())
     }
+    fn kb_run_cache_get(&self, _corpus_id: &str, _key: &str) -> Result<Option<String>> {
+        Err(unimplemented())
+    }
+    fn kb_run_cache_put(&self, _corpus_id: &str, _key: &str, _body: &str) -> Result<()> {
+        Err(unimplemented())
+    }
+    fn kb_run_cache_retain(&self, _corpus_id: &str, _keep: &[String]) -> Result<usize> {
+        Err(unimplemented())
+    }
 
     // ── Backfill history writes ───────────────────────────────────────────────
 

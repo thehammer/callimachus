@@ -95,6 +95,9 @@ pub struct Block {
     /// `any` and each named state → aggregate for the block's start.
     #[serde(default)]
     pub stats: BTreeMap<String, Stat>,
+    /// The reason given for the block (a `block` reason, else its routine's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<GivenReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +127,23 @@ pub struct Routine {
     pub entered_from: Vec<EnteredFrom>,
     pub runs: u32,
     pub poked_runs: u32,
+    /// The claim giving the routine's role: an anchored `routine` fact, else
+    /// a claims-file claim about it; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The role claim's status; `inferred` with only an LLM purpose, `open`
+    /// with nothing.
+    #[serde(default)]
+    pub status: Status,
+    /// True when the routine has an LLM purpose (always `inferred`).
+    #[serde(default)]
+    pub llm_purpose: bool,
+    /// Reasons whose target is the routine or one of its blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<GivenReason>,
+    /// Static-only with a reason: counted as unreached, not static-only.
+    #[serde(default)]
+    pub unreached: bool,
 }
 
 impl Routine {
@@ -180,6 +200,17 @@ pub struct DispatchObservation {
     pub observed: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highest: Option<u32>,
+    /// Per resolved run that dispatched through the table: its highest index
+    /// and the first frame it dispatched to that index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_run: Vec<DispatchRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRun {
+    pub run: String,
+    pub highest: u32,
+    pub frame: u64,
 }
 
 /// Byte classes, in precedence order.
@@ -278,7 +309,228 @@ pub struct Snapshot {
     pub executed_in_data: Vec<ExecutedInData>,
     /// Per resolved run, sorted by run id.
     pub observations: Vec<RunObservations>,
+    /// Every claim (current facts and claims-file records), sorted by id.
+    #[serde(default)]
+    pub claims: Vec<ClaimEntry>,
+    /// LLM artifacts (summaries, purposes, contracts) in the corpus. They are
+    /// not claims and are always `inferred`.
+    #[serde(default)]
+    pub llm_artifacts: u64,
+    /// Value changes of every watched variable fact, by fact id.
+    #[serde(default)]
+    pub value_changes: BTreeMap<String, Vec<RunValueChanges>>,
+    /// Named state → its condition as written in the config.
+    #[serde(default)]
+    pub state_sources: BTreeMap<String, serde_json::Value>,
+    /// Claim and reason review items, sorted.
+    #[serde(default)]
+    pub review: Vec<ReviewItem>,
+    /// Build warnings (an `about` entry that does not resolve, ...).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
+
+/// The status of a statement about the program.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Contradicted by at least one counted observation. Sorted first.
+    Contradicted,
+    /// Supported by a counted observation, contradicted by none.
+    Verified,
+    /// Supported only by static reading, deduction or an LLM.
+    Inferred,
+    /// Something exists, but its meaning is not claimed.
+    #[default]
+    Open,
+}
+
+impl Status {
+    pub const ALL: [Status; 4] = [
+        Status::Verified,
+        Status::Inferred,
+        Status::Contradicted,
+        Status::Open,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Status::Verified => "verified",
+            Status::Inferred => "inferred",
+            Status::Contradicted => "contradicted",
+            Status::Open => "open",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Status> {
+        Status::ALL.into_iter().find(|x| x.as_str() == s)
+    }
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Whether an observation supports or contradicts a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    Contradicts,
+    Supports,
+}
+
+/// One observation behind a status.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EvidenceRecord {
+    pub effect: Effect,
+    /// True when the run's pokes touch a variable the claim depends on: shown,
+    /// never counted.
+    pub perturbed: bool,
+    pub run: String,
+    /// First and last frame of the matching coverage rows, timeline segments
+    /// or edges.
+    pub first: u64,
+    pub last: u64,
+    /// The artifact file the observation comes from, with its sha256 from
+    /// `run.json`.
+    pub file: String,
+    pub sha256: String,
+    /// Named states involved.
+    pub states: Vec<String>,
+    /// One line, e.g. `executed at 0x002158 in state {input:0}, frames 1200-1300`.
+    pub detail: String,
+}
+
+/// A run that could not evaluate a claim's check, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotEvaluable {
+    pub run: String,
+    pub reason: String,
+}
+
+/// A statement about the program: a current fact or a claims-file claim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimEntry {
+    pub id: String,
+    /// `fact` for a dossier fact; otherwise the claims-file origin
+    /// (`survey`, `external`, `owner`, `other`).
+    pub origin: String,
+    /// The fact's kind (facts only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The outside source of an `external` claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The claims file the claim (or its check) came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// The fact's summary or the claim's text.
+    pub text: String,
+    /// The fact's confidence label (facts only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    /// Entity ids the claim is anchored to.
+    #[serde(default)]
+    pub anchors: Vec<String>,
+    /// Masked addresses the claim names: a fact's `data.address`, a claim's
+    /// `about` addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<u64>,
+    /// `about` entries that resolve to nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_about: Vec<String>,
+    /// The check as written (or the automatic `table_count`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<serde_json::Value>,
+    /// True when the check was applied automatically.
+    #[serde(default)]
+    pub check_auto: bool,
+    /// The check's variables plus `depends_on`.
+    #[serde(default)]
+    pub variables: Vec<String>,
+    /// Status without any observation.
+    pub base: Status,
+    pub status: Status,
+    /// Counted and perturbed observations, contradicting first (JSON key
+    /// `observations`, as on every query surface).
+    #[serde(default, rename = "observations")]
+    pub evidence: Vec<EvidenceRecord>,
+    /// Distinct runs with a counted supporting observation.
+    #[serde(default)]
+    pub supporting_runs: u32,
+    /// Named states those supporting observations covered.
+    #[serde(default)]
+    pub supporting_states: Vec<String>,
+    /// Runs whose observations were perturbed for this claim.
+    #[serde(default)]
+    pub perturbed_runs: Vec<String>,
+    /// Resolved runs that could not evaluate the check.
+    #[serde(default)]
+    pub not_evaluable: Vec<NotEvaluable>,
+}
+
+impl ClaimEntry {
+    /// True when any `anchors` entry is `entity_id`.
+    pub fn is_about(&self, entity_id: &str) -> bool {
+        self.anchors.iter().any(|a| a == entity_id)
+    }
+}
+
+/// A reason given for code that is not reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenReason {
+    pub target: u64,
+    /// `block` or `routine`.
+    pub kind: String,
+    /// `shown`, `waiver` or `inferred`.
+    pub basis: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// A review item: not a contradiction, but something to look at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReviewItem {
+    /// `confirmed-no-observation`, `table-count-below`, `not-evaluable`,
+    /// `no-observation`, `perturbed-only`, `unanchored`, `reason-for-running-code`
+    /// or `reason-target-unknown`.
+    pub kind: String,
+    /// The claim id or address the item is about.
+    pub subject: String,
+    pub detail: String,
+}
+
+/// One change of a watched variable's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueChange {
+    pub frame: u64,
+    pub old: i64,
+    pub new: i64,
+    /// Named states of the segment the new value starts.
+    pub states: Vec<String>,
+}
+
+/// A run's value changes of one variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunValueChanges {
+    pub run: String,
+    /// Total number of changes.
+    pub changes: u64,
+    /// The first [`MAX_VALUE_CHANGES`] changes.
+    pub first: Vec<ValueChange>,
+}
+
+/// Value changes kept per run and variable.
+pub const MAX_VALUE_CHANGES: usize = 20;
 
 impl Snapshot {
     /// The first 12 hex digits of the input digest.
@@ -288,6 +540,13 @@ impl Snapshot {
 
     pub fn routine_by_entity(&self, entity_id: &str) -> Option<&Routine> {
         self.routines.iter().find(|r| r.entity_id == entity_id)
+    }
+
+    pub fn claim(&self, id: &str) -> Option<&ClaimEntry> {
+        self.claims
+            .binary_search_by(|c| c.id.as_str().cmp(id))
+            .ok()
+            .map(|i| &self.claims[i])
     }
 
     pub fn routine_at(&self, address: u64) -> Option<&Routine> {

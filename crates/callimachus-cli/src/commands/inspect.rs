@@ -291,11 +291,40 @@ pub fn grounding_text(
 }
 
 /// Text rendering of an entity and its anchored facts, references and variants.
+/// With a knowledge-base build each fact and claim shows its status (verified
+/// unmarked) and its observations; LLM artifacts are always `(inferred)`.
 pub fn entity_text(out: &EntityOutput) -> String {
+    use callimachus_core::kb::report::{evidence_line, status_marker};
     let mut s = format!("{} [{}]\n", out.entity.canonical_name, out.entity.kind);
+    for a in &out.llm_artifacts {
+        s.push_str(&format!("{} (inferred): {}\n", a.kind, a.text));
+    }
     for f in &out.facts {
         s.push_str(&fact_line(f));
         s.push('\n');
+        for e in &f.observations {
+            s.push_str(&format!("  {}\n", evidence_line(e)));
+        }
+    }
+    for c in &out.claims {
+        let source = c
+            .source
+            .as_deref()
+            .map(|x| format!(" (source: {x})"))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "claim: {} [{}]{}  {}{source}\n",
+            c.id,
+            c.origin,
+            status_marker(c.status, c.perturbed_runs.len()),
+            c.text
+        ));
+        for e in &c.observations {
+            s.push_str(&format!("  {}\n", evidence_line(e)));
+        }
+    }
+    if let Some(r) = &out.routine_status {
+        s.push_str(&routine_status_text(r));
     }
     for r in &out.reference {
         s.push_str(&format!(
@@ -316,6 +345,32 @@ pub fn entity_text(out: &EntityOutput) -> String {
     }
     if let Some(c) = &out.coverage {
         s.push_str(&coverage_text(c));
+    }
+    s
+}
+
+/// The routine status of a function entity: its role claim (or LLM purpose)
+/// and the reasons given for its unreached code.
+fn routine_status_text(r: &serde_json::Value) -> String {
+    let str_of = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let role = match r["role"].as_str() {
+        Some(role) => format!("role {role}"),
+        None if r["llm_purpose"] == true => "LLM purpose only".to_string(),
+        None => "no role claimed".to_string(),
+    };
+    let mut s = format!("routine status: {} ({role})", str_of(&r["status"]));
+    if r["unreached"] == true {
+        s.push_str("; unreached (with reason)");
+    }
+    s.push('\n');
+    for x in r["reasons"].as_array().into_iter().flatten() {
+        s.push_str(&format!(
+            "  reason: {} {} {}: {}\n",
+            str_of(&x["kind"]),
+            str_of(&x["basis"]),
+            callimachus_core::kb::snapshot::fmt_addr(x["target"].as_u64().unwrap_or(0)),
+            str_of(&x["reason"])
+        ));
     }
     s
 }
@@ -399,6 +454,7 @@ pub fn run_diegesis(
     // This lets both `calli inspect diegesis <corpus> <entity-id>` and
     // `calli inspect diegesis <corpus> <entity-name>` work from the CLI.
     let input = ExplainComponentInput {
+        topic: None,
         corpus_id: corpus_id.to_string(),
         entity_id: None,
         module_prefix: Some(entity.to_string()),
@@ -592,6 +648,9 @@ mod tests {
             confidence: c.into(),
             evidence: vec![],
             notes: None,
+            status: None,
+            observations: vec![],
+            perturbed_runs: vec![],
         };
         let out = EntityOutput {
             entity,
@@ -599,6 +658,9 @@ mod tests {
             reference: vec![],
             variants: vec![],
             coverage: None,
+            claims: vec![],
+            llm_artifacts: vec![],
+            routine_status: None,
         };
         let text = entity_text(&out);
         assert!(text.contains("fact: a [field] (inferred)  x"), "{text}");

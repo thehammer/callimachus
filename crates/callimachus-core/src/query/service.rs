@@ -306,10 +306,16 @@ impl QueryService {
                         confidence: f.confidence.clone(),
                         evidence: f.evidence.clone(),
                         notes: f.notes.clone(),
+                        status: None,
+                        observations: vec![],
+                        perturbed_runs: vec![],
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let mut facts: Vec<EntityFact> = facts;
+        let (claims, routine_status) = self.entity_statuses(corpus_id, &entity.id, &mut facts);
+        let llm_artifacts = self.entity_llm_artifacts(corpus_id, &entity.id);
         let (reference, variants) = self.linked_references(engine, corpus_id, &entity.id);
         let coverage = (entity.kind == "function")
             .then(|| self.entity_coverage(corpus_id, &entity.id))
@@ -320,6 +326,9 @@ impl QueryService {
             reference,
             variants,
             coverage,
+            claims,
+            llm_artifacts,
+            routine_status,
         }
     }
 
@@ -444,6 +453,28 @@ impl QueryService {
     pub fn list_facts(&self, input: ListFactsInput) -> ToolResult<ListFactsOutput> {
         let freshness = self.corpus_freshness_for(&input.corpus_id);
         self.try_result(|| {
+            let required = match input.require_status.as_deref() {
+                None => None,
+                Some(r) => match crate::kb::Status::parse(r) {
+                    Some(s) => Some(s),
+                    None => {
+                        return Ok(ToolResult::invalid_input(format!(
+                            "require_status: unknown status `{r}` (expected verified, inferred, contradicted or open)"
+                        )));
+                    }
+                },
+            };
+            let statuses = self.fact_statuses(&input.corpus_id);
+            if required.is_some() && statuses.is_none() {
+                return Ok(ToolResult::error(
+                    "no_build",
+                    format!(
+                        "require_status needs a knowledge-base build of {:?}; run `calli kb build`",
+                        input.corpus_id
+                    ),
+                    false,
+                ));
+            }
             let engine = CorrectionsEngine::load(self.db.as_ref(), &input.corpus_id)?;
             let facts = engine
                 .facts_in_corpus(&input.corpus_id)
@@ -455,9 +486,28 @@ impl QueryService {
                         .as_ref()
                         .is_none_or(|t| f.topic.as_ref() == Some(t))
                 })
-                .map(|(f, a)| ListedFact {
-                    fact: f.clone(),
-                    anchors: a.to_vec(),
+                .map(|(f, a)| {
+                    let (status, observations) = match &statuses {
+                        None => (None, vec![]),
+                        Some(m) => match m.get(&f.id) {
+                            Some((st, ev)) => (Some(*st), ev.clone()),
+                            None => (Some(crate::kb::status::fact_base(&f.confidence)), vec![]),
+                        },
+                    };
+                    match (required, status) {
+                        (Some(r), Some(st)) if r != st => FactItem::Refused {
+                            refused: RefusedFact {
+                                fact: f.id.clone(),
+                                status: st,
+                            },
+                        },
+                        _ => FactItem::Listed(Box::new(ListedFact {
+                            fact: f.clone(),
+                            anchors: a.to_vec(),
+                            status,
+                            observations,
+                        })),
+                    }
                 })
                 .collect();
             Ok(ToolResult::ok(ListFactsOutput { facts }))
@@ -613,10 +663,14 @@ impl QueryService {
             }
             edges.truncate(limit);
             let count = edges.len();
+            let observed = ids
+                .iter()
+                .find_map(|id| self.edges_observed(&input.corpus_id, id));
             Ok(ToolResult::ok(EntityEdgesOutput {
                 entity_id: input.entity_id,
                 edges,
                 count,
+                observed,
             }))
         })
         .with_corpus_freshness(freshness)
@@ -1257,10 +1311,33 @@ impl QueryService {
     ) -> ToolResult<ExplainComponentOutput> {
         let freshness = self.corpus_freshness_for(&input.corpus_id);
         self.try_result(|| {
-            let max_depth = input.max_depth.unwrap_or(3);
+            let mut max_depth = input.max_depth.unwrap_or(3);
+
+            // A topic (given, or a module prefix that names no entity but a
+            // topic of the knowledge base) explains that topic's routines.
+            let mut topic_routines: Vec<String> = Vec::new();
+            if let Some(t) = &input.topic {
+                topic_routines = self.kb_topic_routines(&input.corpus_id, t);
+            } else if input.entity_id.is_none()
+                && let Some(prefix) = &input.module_prefix
+                && self
+                    .db
+                    .entity_find_by_name(&input.corpus_id, prefix)?
+                    .is_empty()
+            {
+                topic_routines = self.kb_topic_routines(&input.corpus_id, prefix);
+            }
 
             // Seed entities.
-            let seeds: Vec<Entity> = if let Some(eid) = &input.entity_id {
+            let seeds: Vec<Entity> = if !topic_routines.is_empty() {
+                max_depth = input.max_depth.unwrap_or(0);
+                topic_routines
+                    .iter()
+                    .filter_map(|id| self.db.entity_get_by_id(id).ok().flatten())
+                    .collect()
+            } else if input.topic.is_some() {
+                Vec::new()
+            } else if let Some(eid) = &input.entity_id {
                 self.db
                     .entity_get_by_id(eid)?
                     .map(|e| vec![e])
@@ -1355,11 +1432,12 @@ impl QueryService {
             for node in &nodes {
                 let indent = "  ".repeat(node.depth as usize);
                 narrative.push_str(&format!("{indent}## {} (`{}`)\n", node.name, node.kind));
+                // LLM artifacts are never verified: always tagged inferred.
                 if let Some(p) = &node.purpose {
-                    narrative.push_str(&format!("{indent}{p}\n"));
+                    narrative.push_str(&format!("{indent}{p} (inferred)\n"));
                 }
                 if let Some(s) = &node.summary {
-                    narrative.push_str(&format!("{indent}{s}\n"));
+                    narrative.push_str(&format!("{indent}{s} (inferred)\n"));
                 }
                 for (i, b) in node.blocks.iter().enumerate() {
                     narrative.push_str(&format!(
@@ -1372,9 +1450,15 @@ impl QueryService {
                 narrative.push('\n');
             }
 
+            let ids: Vec<String> = nodes.iter().map(|n| n.entity_id.clone()).collect();
+            let kb = self.explain_kb(&input.corpus_id, &ids);
+            if let Some(kb) = &kb {
+                narrative.push_str(&explain_kb_text(kb));
+            }
             Ok(ToolResult::ok(ExplainComponentOutput {
                 narrative: narrative.trim_end().to_string(),
                 nodes,
+                kb,
             }))
         })
         .with_corpus_freshness(freshness)
@@ -1427,6 +1511,46 @@ impl QueryService {
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 /// Jaccard similarity between two entity ID sets.
+/// The knowledge-base section of a diegesis: routine roles and statuses,
+/// claims contradicted first, and what this phase does not capture.
+fn explain_kb_text(kb: &serde_json::Value) -> String {
+    let str_of = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let mut out = String::from("## Knowledge base\n");
+    for r in kb["routines"].as_array().into_iter().flatten() {
+        let role = r["role"]
+            .as_str()
+            .map(|x| format!(", role {x}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- {} {}: {}{role}; {}\n",
+            str_of(&r["address"]),
+            str_of(&r["name"]),
+            str_of(&r["status"]),
+            if r["reached"] == true {
+                "reached"
+            } else {
+                crate::query::kb_service::NEVER_OBSERVED
+            }
+        ));
+    }
+    for c in kb["claims"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "- claim {} ({}): {}\n",
+            str_of(&c["id"]),
+            str_of(&c["status"]),
+            str_of(&c["text"])
+        ));
+        for e in c["observations"].as_array().into_iter().flatten() {
+            if let Ok(e) = serde_json::from_value::<crate::kb::snapshot::EvidenceRecord>(e.clone())
+            {
+                out.push_str(&format!("  - {}\n", crate::kb::report::evidence_line(&e)));
+            }
+        }
+    }
+    out.push_str(&format!("- note: {}\n", str_of(&kb["not_captured"])));
+    out
+}
+
 fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
@@ -2191,6 +2315,7 @@ mod tests {
             entity_id: Some("e-query-service".into()),
             module_prefix: None,
             max_depth: Some(1),
+            topic: None,
         });
         let ToolResult::Ok(s) = result else {
             panic!("expected Ok: {result:?}")

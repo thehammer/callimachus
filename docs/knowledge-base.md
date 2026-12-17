@@ -1,8 +1,9 @@
-# Knowledge base: evidence runs and coverage
+# Knowledge base: evidence runs, coverage, claims and statuses
 
 For a decompiled program (a [binary-export](binary-export.md) corpus), the knowledge base says
-**what we know, how we know it, and what we have not checked**. This page covers the first
-part: **evidence runs** and the **coverage join**. An evidence run records what the program
+**what we know, how we know it, and what we have not checked**. This page covers
+**evidence runs**, the **coverage join**, and **claims** with their **statuses** (see
+[Claims and statuses](#claims-and-statuses)). An evidence run records what the program
 actually executed under an emulator; Callimachus joins the runs with the static code map and
 the imported [facts](facts.md) and reports, per routine and per **basic block**, what was
 reached and what is static-only.
@@ -234,13 +235,27 @@ snapshot stores nothing.
 
 ### Cost and input checks
 
-Run files are hashed by streaming and only the four known data files are parsed. A parsed run is
-cached by its file hashes, so a rebuild with unchanged runs does not parse them again. A block or
+Every listed run file is verified by sha256 on every build. The four data files are read whole,
+hashed, and parsed from those same bytes; other listed files are hashed by streaming. The parsed
+data of each run is stored in the database (`kb_run_cache`, migration 022) under the sha256 of
+its four data files, so a rebuild parses only runs whose data files changed: adding one run
+parses only that run, even in a new process. `kb build` prints `parsed N runs`. Stored data no
+registered run uses any more is dropped after each build. A block or
 fill run that ends before it starts, or a table whose `width * count` overflows, fails the build
 with a message; a fill byte over 255 fails bundle loading.
 
-Migrations are forward-only: `020` and `021` apply in order on a fresh store and on a schema-19
-store, and there is no down step.
+Migrations are forward-only: `020`, `021` and `022` apply in order on a fresh store and on a
+schema-19 store, and there is no down step.
+
+### Run paths and the evidence root
+
+`kb_runs` stores a run folder relative to the corpus's `evidence_root` when the folder is under
+it (absolute otherwise). Set the root with `calli corpus set <corpus> evidence_root <dir>`
+before registering runs. Snapshots, `kb show runs` and the `coverage` tool show the path as
+registered, so moving the evidence root (and updating `evidence_root`) changes no snapshot.
+
+A snapshot built before `variables` were stored (job 1's first builds) needs a `kb build` before
+an inline condition works in `code_by_state`.
 
 ## The report
 
@@ -248,19 +263,34 @@ store, and there is no down step.
 
 ```
 prog knowledge base, build 3f2a9c41d0e7
-routines 288 known (241 reached, 47 static-only, 0 unreached; 11 without C); blocks 5210 (4012 reached, 1198 static-only); hidden 3
+routines 288 known (241 reached, 31 static-only, 16 unreached; 11 without C); blocks 5210 (4012 reached, 1198 static-only); hidden 3; claims 412: verified 268, inferred 131, contradicted 4, open 9
 ROM 524,288 bytes: code 4.1%, data tables 18.0%, assets 61.2%, fill 9.4%, unreached 0.0%, unclassified 7.3%
 runs 52 (49 resolved, 3 unresolved, 1 truncated, 6 poked)
+LLM artifacts 830 (all inferred)
 
-topic         routines  reached  static-only  blocks  reached  static-only  player-facing
-weapons             12       11            1     310      260           50  yes
+topic         routines  reached  static-only  blocks  reached  static-only  verified  inferred  contradicted  open  player-facing
+weapons             12       11            1     310      260           50        40        12             1     2  yes
 
-player-facing static-only blocks: 37 in 9 routines
-  0x002534 weapon [weapons by fact]: 0x002560-0x00257f, 0x0025a0-0x0025b3
+contradicted claims: 1
+  survey.bomb-routine [weapons] (contradicted)  Routine 0x002158 runs only with button b held
+    contradicted by run w-items-run, frames 1200-1300 (coverage.jsonl 3f2a9c41d0e7): executed at 0x002158 in state {input:0}, frames 1200-1300
+
+external mechanics: 2 (1 open)
+  ext.lock-on [weapons] (open)  The third weapon locks onto a surviving target (source: instruction manual)
+  ext.bomb-count [weapons]  Three bombs per life (source: wiki); 2 supporting runs, states play
+
+player-facing static-only blocks: 37 in 9 routines (needs a reason 30, reason given 7)
+needs a reason: 30 blocks in 8 routines
+  0x002534 weapon [weapons by fact]: 0x002560-0x00257f (a run was truncated: long-run)
+reason given: 7 blocks in 2 routines
+  0x002534 weapon [weapons by fact]: 0x0025a0-0x0025b3 (waiver: owner accepts: debug path)
+
+review items: 9 (confirmed without a resolving observation 3, table counts below the claim 1, ...; executed inside data 1, overlaps 2, entered mid-block 1, hidden inside routines 0)
+  table-count-below table.enemies: highest observed index 59 of claimed count 92; not a contradiction
 
 hidden code: 3 regions
   0x00a120 (14 instructions) outside every routine; first run w-items-run frame 1204; entered from 0x0021a8
-conflicts and review items: 4  (executed inside data 1, overlaps 2, entered mid-block 1)
+conflicts and review items: 4  (executed inside data 1, overlaps 2, entered mid-block 1, hidden inside routines 0)
 unresolved runs: old-run: cartridge differs
 change since last build: routines reached +2, blocks reached +31, hidden -1, unclassified -0.4%
 evidence 1.2 GB of 5 GB per cartridge; runs over 100 MB: none
@@ -268,8 +298,17 @@ evidence 1.2 GB of 5 GB per cartridge; runs over 100 MB: none
 
 - Adjacent static-only blocks are shown as one range. Long sections show 20 lines and point to
   `kb show`.
-- `--topic T` restricts the routine and block counts, the topic table and the player-facing
-  section to routines of topic T.
+- Sections after the topic table, in order: **contradicted claims** (each with its
+  contradicting observations), **external mechanics** (every `external` claim with its status,
+  open ones first), **player-facing static-only blocks** split into "needs a reason" and
+  "reason given (basis)", **review items** (claims and reasons, then job 1's counts), then job 1's
+  hidden code and other items.
+- A static-only block in the player-facing list carries `(a run was truncated: r)` only when a
+  resolved run `r` was truncated before its end (`truncated.frame` below `frames`, or no frame
+  recorded): such a run could have reached the block. The JSON carries `truncated_runs`.
+- `--topic T` restricts the routine and block counts, the claims, the topic table, the
+  sections and the review items to topic T (a claim is in T when its topic is T or it is
+  anchored to a routine of topic T).
 - "change since last build" compares with the previous stored snapshot (`none (first build)`
   for the first).
 - The evidence line sums the listed file sizes of resolved runs.
@@ -285,23 +324,34 @@ calli kb runs add <corpus> <dir>...     register run folders (absolute path + id
                                         the same id with a different path is refused
 calli kb runs list <corpus>
 calli kb runs remove <corpus> <id>
-calli kb build <corpus> --config FILE   compute and store the snapshot; prints the headline and
-                                        `changed: routines N, blocks N, hidden N`
+calli kb build <corpus> --config FILE   compute and store the snapshot; prints the headline,
+                                        `changed: routines N, blocks N, hidden N, claims N` and
+                                        `parsed N runs`
+calli kb fact <corpus> <fact id | address> [--require STATUS] [--json]
+                                        one fact or claim with its status and evidence
 calli kb report <corpus> [--json] [--topic T]
 calli kb show <corpus> <key> [--topic T] [--player-facing] [--json] [--limit N]
 calli kb seeds <corpus> --out FILE
 ```
 
 The diff line counts items whose status changed since the previous snapshot: routines and
-blocks whose reached / static-only status differs (or that appeared or disappeared), and hidden
-regions that appeared or disappeared. The first build prints `changed: first build`.
+blocks whose reached / static-only status differs (or that appeared or disappeared), hidden
+regions that appeared or disappeared (counted as in the headline: regions inside a routine's
+range are review items, not hidden code), and claims whose status changed (or that appeared or
+disappeared). The first build prints `changed: first build`.
 
 `kb show` keys:
 
 | Key | Items |
 |---|---|
-| `routines.reached`, `routines.static-only`, `routines.without-c` | routines (`--topic`, `--player-facing` filter) |
-| `blocks.static-only` | static-only blocks with their routine (`--topic`, `--player-facing`) |
+| `routines.reached`, `routines.static-only`, `routines.unreached`, `routines.without-c` | routines (`--topic`, `--player-facing` filter); `unreached` = static-only with a reason |
+| `blocks.static-only` | static-only blocks with their routine and reason (`--topic`, `--player-facing`) |
+| `blocks.needs-reason` | static-only blocks of player-facing routines without a `shown` or `waiver` reason |
+| `claims`, `claims.verified`, `claims.inferred`, `claims.contradicted`, `claims.open` | claims with status, check and evidence, contradicted first; `claims` also lists the routine statuses in scope |
+| `claims.changed` | claims whose status changed since the previous build |
+| `claims.external` | `external` claims |
+| `claims.perturbed` | claims with perturbed observations |
+| `review` | claim and reason review items |
 | `hidden`, `outside-image`, `mid-block` | hidden regions, pcs outside the image, mid-block entries |
 | `overlaps`, `executed-in-data` | byte-class review items |
 | `bytes.<class>` | ranges of `code`, `data-table`, `asset`, `fill`, `unreached`, `unclassified`, largest first |
@@ -318,5 +368,234 @@ nothing (saying so) when there is no hidden code:
 
 See [mcp-tools.md](mcp-tools.md): `coverage` (the report JSON or one expansion),
 `code_by_state` (routines observed in a named state or an inline condition, optionally only
-those touching an entity), the `coverage` object on function entities from `entity`, and the
-`routines` / `routines_without_c` / `platform` fields of `corpus_overview`.
+those touching an entity, and claims "claimed to run here, not observed"), `fact` and
+`list_facts` with `require_status` (the generator contract), the statuses, `coverage` and
+`routine_status` on entities from `entity`, `observed` on `entity_edges`, `kb` on
+`explain_component`, and the `routines` / `routines_without_c` / `platform` fields of
+`corpus_overview`.
+
+## Claims and statuses
+
+Every statement about the program carries exactly one **status**, with the evidence behind it:
+
+| Status | Meaning |
+|---|---|
+| **verified** | At least one observation from a resolved, unperturbed run supports it, and no such observation contradicts it. |
+| **inferred** | Supported only by static reading, deduction or an LLM. Nothing contradicts it. |
+| **contradicted** | At least one observation contradicts it. It is shown with that observation. |
+| **open** | Something exists, but its meaning is not claimed (a fact with confidence `unknown`, or an unanchored question). |
+
+Rules:
+
+- **An LLM never verifies anything.** Summaries, purposes and contracts are not claims. They are
+  counted separately ("LLM artifacts N (all inferred)") and every surface tags them `(inferred)`.
+- **Absence of an observation is never a contradiction**, only a review item.
+- **No winner is picked silently.** A contradiction is shown next to the observation that
+  contradicts it, in entity output, in the report and in queries.
+- **A dossier `confirmed` fact is verified only through an observation that resolves here.**
+  Otherwise it stays `inferred` and is listed for review as "confirmed in the facts, no
+  resolving observation".
+
+### What is a claim
+
+- every current (non-retracted) fact;
+- every claim of the claims files named by the config.
+
+### Config additions (format stays 1)
+
+```json
+{"format": 1, "player_facing_topics": ["..."], "states": ["..."],
+ "claims": ["survey.json", "mechanics.json", "checks.json"],
+ "reasons": "reasons.json"}
+```
+
+Both are paths relative to the config file. A file that cannot be read stops the build.
+
+### Claims file (format 1)
+
+```json
+{"format": 1,
+ "claims": [
+   {"id": "survey.bomb-routine", "origin": "survey", "topic": "weapons",
+    "text": "Routine 0x002158 runs only with button b held",
+    "about": ["0x002158"],
+    "check": {"executes_only_when": {"at": ["0x002158"], "when": {"var": "input", "held": "b"}}}},
+   {"id": "ext.lock-on", "origin": "external", "source": "instruction manual", "topic": "weapons",
+    "text": "The third weapon locks onto a surviving target"}
+ ],
+ "checks": [
+   {"fact": "bomb.reset", "check": {"value_after": {"var": "var.bombs", "transition": {"var": "var.dead", "from": 1, "to": 0}, "equals": 3}},
+    "depends_on": ["var.dead"]}
+ ]}
+```
+
+| Field | Rule |
+|---|---|
+| `id` | the fact-id pattern ([facts.md](facts.md)); must not equal a fact id; unique across claims files |
+| `origin` | `survey`, `external`, `owner` or `other` |
+| `source` | required for `external` (the manual, a wiki, a review) |
+| `topic` | free text, normally a fact topic |
+| `text` | 1 to 300 characters |
+| `about` | addresses, fact ids or entity names; each must resolve, otherwise a warning, and the claim is shown unanchored (review item `unanchored`) |
+| `check`, `depends_on` | optional; `depends_on` lists variable facts the claim depends on |
+
+`checks[]` attaches a check (and `depends_on`) to an **existing fact**, which must exist and not
+be retracted; a fact takes at most one attached check.
+
+An invalid record stops the build with an error naming the file, the id, the JSON path and the
+reason: `survey.json: survey.bomb-routine: $.claims[0].check.executes_only_when.when.var: `var.x` is not a variable fact`.
+
+An `about` address resolves to the routine of the code map at that address, else to entities
+with that canonical address; a fact id resolves to its anchors (or its materialised entity); an
+entity name resolves by canonical name or alias, or as an entity id.
+
+### Checks
+
+Each check reads some variables (below); `depends_on` adds more. Checks are evaluated per
+resolved run. A run that does not watch a variable the check needs is **not evaluable** for it
+(the claim lists the run and why).
+
+| Check | Reads | Supported when | Contradicted when |
+|---|---|---|---|
+| `executes {at: [addr...], when?: COND}` | `when`'s variables | an `at` pc executed in a run state satisfying `when` (or in any state) | never |
+| `executes_only_when {at, when}` | `when`'s variables | an `at` pc executed, and every such execution was in a state where `when` holds | an `at` pc executed in a run state where `when` is false (evaluable in that run) |
+| `value_unchanged_across {var, transition: {var, from, to}}` | `var`, the transition var | `var` is equal in the segment before and the segment at an observed transition | `var` differs between those two segments |
+| `value_after {var, transition, equals: N}` | `var`, the transition var | `var` equals N in the segment at an observed transition | `var` differs from N there |
+| `values_within {var, in?: [..], min?, max?}` | `var` | `var` was observed and every observed value is inside | any observed value is outside |
+| `table_count {table: fact id or address, count}` | nothing | the highest observed dispatch index h is `count − 1` | h ≥ `count` ("dispatch to index h beyond the claimed count") |
+
+- `executes` and `executes_only_when` read the run's `coverage.jsonl` rows and evaluate `when`
+  per run **state** (the variables must be watched with `state: true`). A state in which a
+  variable has no value is neither for nor against.
+- The value checks read `timeline.jsonl` (every watched value, `state` or not). A **transition**
+  is a boundary between two consecutive segments where the transition variable goes from
+  `from` to `to`; the first segment has no boundary before it, so no transition is observed
+  there. A variable changing in the same segment as the transition (both change at the same
+  frame) differs at the boundary: a contradiction for `value_unchanged_across`.
+- `table_count` uses job 1's dispatch observations: index i is observed when an edge from a
+  reader routine of the table goes to `targets[i]`. h < `count − 1` is a **review item**
+  ("highest observed index h of claimed count N; not a contradiction") and the status stays at
+  its base. The table must be a code table of the bundle with decoded `targets`; otherwise the
+  check is not evaluable. `table_count` is applied **automatically** to every `table` fact with
+  a `count` and a `code` object, unless a check is attached to the fact explicitly.
+- `COND` is the condition grammar above plus one leaf, `{"state": "<named state>"}`, which holds
+  when the run state satisfies that named state's `when`. A named state's own condition cannot
+  use this leaf.
+
+### Perturbation
+
+A run is **perturbed** for a claim when any of its `pokes[].variables` is among the check's
+variables ∪ `depends_on`, or when a poke's address range (`address`, `size`, masked with the
+corpus `address_mask`) overlaps such a variable fact's `address`/`size`. Its observations are
+recorded and shown, marked perturbed, but **not counted**. A poked run may support or
+contradict claims that do not depend on the poked variables.
+
+### Base status (no observation)
+
+| Claim | Base |
+|---|---|
+| fact `unknown` | open |
+| fact `inferred` | inferred |
+| fact `confirmed` | inferred, plus a review item unless the final status is verified or contradicted |
+| claim of origin `survey`, `owner`, `other` | inferred |
+| claim of origin `external` | open without a check, inferred with one (anchoring a mechanic to code is static reading) |
+
+### Final status (K4.1)
+
+In this order:
+
+1. any counted contradicting observation → **contradicted**;
+2. else any counted supporting observation → **verified**;
+3. else the base status.
+
+### Evidence records
+
+Each counted or perturbed observation becomes one record per run and effect: the run id, the
+frames (first..last of the matching coverage rows, timeline segments or dispatch edge), the
+artifact file name (`coverage.jsonl`, `timeline.jsonl`, `edges.jsonl`) and its sha256 from
+`run.json`, the named states involved, and a one-line detail (for example `executed at 0x002158
+in state {input:0}, frames 1200-1300`). A verified claim also shows the number of supporting runs
+and the named states they covered. If a run's file is deleted or changed, the run becomes
+unresolved and its records disappear on the next build; the claim returns to its base status
+and the diff line counts it.
+
+### Routine status
+
+For every routine: the status of its role claim, which is an anchored `routine` fact; else a
+claims-file claim whose `about` names it; else `inferred` when it has an LLM purpose; else
+`open`.
+
+### Reasons file (format 1)
+
+```json
+{"format": 1, "reasons": [
+  {"target": "0x002560", "kind": "block", "basis": "waiver", "reason": "owner accepts: debug path", "by": "owner"},
+  {"target": "0x00a000", "kind": "routine", "basis": "inferred", "reason": "only called from the debug entry; no input path found"},
+  {"target": "0x002580", "kind": "block", "basis": "shown", "reason": "guarded by a flag never set", "evidence": "free text or a path"}]}
+```
+
+- `kind` is `block` (the block starting at `target`) or `routine` (the routine at `target`;
+  the reason covers all its blocks that have no block reason). `basis` is `shown`, `waiver` or
+  `inferred`.
+- A static-only routine with any reason (for it or one of its blocks) moves from
+  "static-only" to **"unreached (with reason)"** in the headline.
+- Static-only blocks in a **player-facing** routine need basis `shown` or `waiver`. Without one
+  they are listed as **needs a reason**; `inferred` is not enough there. Outside player-facing
+  routines any basis is enough.
+- A reason whose target is reached is a review item ("reason given for code that runs"); a
+  target not in the code map is a review item too.
+
+### External mechanics (K18)
+
+Statements from outside sources (a manual, wikis, reviews) are claims with origin `external`.
+Each must end verified, contradicted, or visibly open in the report's "external mechanics"
+section. Anchoring one to code (a check such as `executes` at the block that would implement
+it) makes it inferred; a run that executes that code verifies it.
+
+### Review items
+
+| Kind | When |
+|---|---|
+| `confirmed-no-observation` | a `confirmed` fact that is neither verified nor contradicted |
+| `table-count-below` | `table_count` with h < count − 1 in every counted run |
+| `not-evaluable` | a check no resolved run can evaluate |
+| `no-observation` | a check some run can evaluate, with no observation at all |
+| `perturbed-only` | a claim observed only in perturbed runs |
+| `unanchored` | a claim whose `about` does not resolve |
+| `reason-for-running-code` | a reason whose target is reached |
+| `reason-target-unknown` | a reason whose target is not in the code map |
+
+Job 1's items (executed inside data, overlaps, entered mid-block, hidden inside routines) follow.
+
+### Generator contract
+
+A generator (a tool that writes code or docs from the knowledge base) asks for facts with the
+status it requires:
+
+```
+calli kb fact <corpus> <fact id | address> [--require verified] [--json]
+```
+
+prints the fact (or claim) with its status, base status, check and evidence. With `--require`
+and a different status it prints `refused: <id> is <status>` and exits **3**. The MCP `fact`
+tool and `list_facts` accept `require_status` and return
+`{"refused": {"fact": ..., "status": ...}}` instead of the value.
+
+### Query surfaces
+
+- `entity`: facts and claims anchored to the entity show their status (text: `(inferred)`,
+  `(contradicted)`, `(open)`, and `(perturbed: N runs)`; verified is unmarked) with their
+  evidence records, contradicted first. Summary, purpose and contract are tagged `(inferred)`.
+  A function adds its routine status and reasons.
+- `entity_edges` on a variable or table entity adds `observed`: each static reader and writer
+  with its routine's observed named states (runs, frames, first `(run, frame)`) or `never
+  observed running`; for a watched variable, its **value changes** per run (the number of
+  changes and the first 20 `(frame, old -> new, named states)`, extracted at build time); and
+  the claims about the entity with statuses.
+- `explain_component` keeps its fields and adds `kb` for the component's routines (or, with
+  `topic`, the routines of that topic): role and status, the variables they read and write
+  with observed writers and states, claims with statuses and evidence (contradicted first),
+  and a line saying sound requests and timing are not captured in this phase.
+- `code_by_state` adds `claimed_not_observed`: claims whose check is `executes` with a `when`
+  that is exactly `{"state": NAME}` (or the named state's condition as written) and that are not
+  verified.

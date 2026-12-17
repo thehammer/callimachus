@@ -109,6 +109,45 @@ pub fn snapshot_head(db: &Database, corpus_id: &str) -> Result<Option<(i64, Stri
         .optional()?)
 }
 
+/// The cached parsed run data stored under `key`, if any.
+pub fn run_cache_get(db: &Database, corpus_id: &str, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .conn()
+        .query_row(
+            "SELECT body FROM kb_run_cache WHERE corpus_id = ?1 AND data_key = ?2",
+            params![corpus_id, key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Store parsed run data under `key` (replacing any previous body).
+pub fn run_cache_put(db: &Database, corpus_id: &str, key: &str, body: &str) -> Result<()> {
+    db.conn().execute(
+        "INSERT OR REPLACE INTO kb_run_cache (corpus_id, data_key, body) VALUES (?1, ?2, ?3)",
+        params![corpus_id, key, body],
+    )?;
+    Ok(())
+}
+
+/// Drop cached run data whose key is not in `keep`. Returns the rows removed.
+pub fn run_cache_retain(db: &Database, corpus_id: &str, keep: &[String]) -> Result<usize> {
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT data_key FROM kb_run_cache WHERE corpus_id = ?1")?;
+    let keys: Vec<String> = stmt
+        .query_map(params![corpus_id], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut removed = 0;
+    for k in keys.iter().filter(|k| !keep.contains(k)) {
+        removed += db.conn().execute(
+            "DELETE FROM kb_run_cache WHERE corpus_id = ?1 AND data_key = ?2",
+            params![corpus_id, k],
+        )?;
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +180,24 @@ mod tests {
         );
         assert!(run_remove(&db, "c", "a").unwrap());
         assert!(!run_remove(&db, "c", "a").unwrap());
+    }
+
+    #[test]
+    fn run_cache_put_get_retain() {
+        let db = db();
+        run_cache_put(&db, "c", "k1", "one").unwrap();
+        run_cache_put(&db, "c", "k2", "two").unwrap();
+        run_cache_put(&db, "c", "k1", "uno").unwrap();
+        assert_eq!(
+            run_cache_get(&db, "c", "k1").unwrap().as_deref(),
+            Some("uno")
+        );
+        assert_eq!(run_cache_retain(&db, "c", &["k2".into()]).unwrap(), 1);
+        assert_eq!(run_cache_get(&db, "c", "k1").unwrap(), None);
+        assert_eq!(
+            run_cache_get(&db, "c", "k2").unwrap().as_deref(),
+            Some("two")
+        );
     }
 
     #[test]

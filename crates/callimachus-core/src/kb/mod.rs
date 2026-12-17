@@ -6,6 +6,8 @@
 //! comes from facts, the static graph and registered run folders.
 
 pub mod build;
+pub mod checks;
+pub mod claims;
 pub mod code_map;
 pub mod condition;
 pub mod config;
@@ -13,8 +15,9 @@ pub mod coverage;
 pub mod evidence;
 pub mod report;
 pub mod snapshot;
+pub mod status;
 
 pub use code_map::{CodeBlock, CodeFunction, CodeMap, CodeTable, FillRun};
 pub use condition::Condition;
 pub use config::KbConfig;
-pub use snapshot::Snapshot;
+pub use snapshot::{Snapshot, Status};

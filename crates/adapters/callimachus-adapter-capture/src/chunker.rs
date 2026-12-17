@@ -356,6 +356,7 @@ fn build_chunk(corpus_id: &str, group: &EndpointGroup) -> Result<Chunk> {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 

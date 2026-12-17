@@ -60,7 +60,7 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "entity",
-            description: "Look up an entity by name or ID. Returns full entity details including aliases and locations. Function entities of a corpus with a knowledge-base build carry a `coverage` object (reached or static-only, blocks, states, entered from, topics).",
+            description: "Look up an entity by name or ID. Returns full entity details including aliases and locations. Function entities of a corpus with a knowledge-base build carry a `coverage` object (reached or static-only, blocks, states, entered from, topics). With a knowledge-base build, facts and claims carry their status (verified, inferred, contradicted, open) and observations, contradicted first; summary, purpose and contract are LLM artifacts, always inferred; functions carry their routine status.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -73,7 +73,7 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "entity_edges",
-            description: "Get the relationship edges for an entity (inbound, outbound, or both).",
+            description: "Get the relationship edges for an entity (inbound, outbound, or both). For a variable or table entity with a knowledge-base build, `observed` adds each static reader and writer with the named states it was observed running in (runs, frames, first run and frame) or `never observed running`, the variable's value changes per run, and the claims about it with statuses.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -325,14 +325,15 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "explain_component",
-            description: "Assemble a diegesis (multi-paragraph narrative) explaining a component via BFS over call edges, using pre-indexed purposes, summaries, and block blurbs. Zero LLM calls at query time.",
+            description: "Assemble a diegesis (multi-paragraph narrative) explaining a component via BFS over call edges, using pre-indexed purposes, summaries, and block blurbs (LLM artifacts, always tagged inferred). Zero LLM calls at query time. With a knowledge-base build, `kb` adds each routine's role and status, the variables it reads and writes with their observed writers and states, and the claims about them with statuses and evidence, contradicted first.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "corpus_id": { "type": "string", "description": "The corpus identifier." },
                     "entity_id": { "type": "string", "description": "Seed entity ID (use this OR module_prefix)." },
                     "module_prefix": { "type": "string", "description": "Name prefix to seed the BFS (use this OR entity_id)." },
-                    "max_depth": { "type": "integer", "description": "BFS depth limit (default 3).", "default": 3 }
+                    "max_depth": { "type": "integer", "description": "BFS depth limit (default 3; 0 for a topic).", "default": 3 },
+                    "topic": { "type": "string", "description": "Explain the routines of this knowledge-base topic (a module_prefix that names no entity but a topic works too)." }
                 },
                 "required": ["corpus_id"]
             }),
@@ -381,12 +382,12 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "coverage",
-            description: "Knowledge-base coverage of a binary-export corpus from its latest `calli kb build`: routines and basic blocks reached or static-only in evidence runs, hidden code, byte classes, runs and review items. Without `expand`, returns the report; every count carries an `expand` key that returns its items (see docs/knowledge-base.md).",
+            description: "Knowledge-base report of a binary-export corpus from its latest `calli kb build`: every claim's status (verified, inferred, contradicted, open) with the observations behind it, contradicted claims, external mechanics, routines and basic blocks reached, static-only or unreached (with a reason), player-facing blocks that need a reason, hidden code, byte classes, runs and review items. LLM artifacts are counted separately and always inferred. Without `expand`, returns the report; every count carries an `expand` key that returns its items (see docs/knowledge-base.md).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "corpus_id": { "type": "string" },
-                    "expand": { "type": "string", "description": "Expansion key: routines.reached, routines.static-only, routines.without-c, blocks.static-only, hidden, outside-image, mid-block, overlaps, executed-in-data, bytes.<class> (code, data-table, asset, fill, unreached, unclassified), runs, runs.unresolved, runs.poked." },
+                    "expand": { "type": "string", "description": "Expansion key: claims, claims.verified, claims.inferred, claims.contradicted, claims.open, claims.changed, claims.external, claims.perturbed, review, routines.reached, routines.static-only, routines.unreached, routines.without-c, blocks.static-only, blocks.needs-reason, hidden, outside-image, mid-block, overlaps, executed-in-data, bytes.<class> (code, data-table, asset, fill, unreached, unclassified), runs, runs.unresolved, runs.poked." },
                     "topic": { "type": "string", "description": "Only routines (and their blocks) of this topic." },
                     "player_facing": { "type": "boolean", "description": "Only routines in player-facing topics (with expand)." },
                     "limit": { "type": "integer", "description": "Max items in an expansion." }
@@ -396,7 +397,7 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "code_by_state",
-            description: "Routines (and their blocks) observed executing in a program state, from the latest knowledge-base build: a named state from the build config, or an inline condition such as {\"var\":\"var.flow\",\"eq\":4}. Each routine has runs, frames and its first (run, frame). With `touches`, only routines with a static reads/writes/uses_table edge to that entity, plus `not_observed` for the ones among them never seen in the state. Runs that cannot evaluate the state are listed with the reason.",
+            description: "Routines (and their blocks) observed executing in a program state, from the latest knowledge-base build: a named state from the build config, or an inline condition such as {\"var\":\"var.flow\",\"eq\":4}. Each routine has runs, frames and its first (run, frame). With `touches`, only routines with a static reads/writes/uses_table edge to that entity, plus `not_observed` for the ones among them never seen in the state. Runs that cannot evaluate the state are listed with the reason. `claimed_not_observed` lists claims whose check says the code runs in exactly this state but that are not verified.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -411,15 +412,29 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "list_facts",
-            description: "List the confirmed facts imported into a corpus (see docs/facts.md), with the entities each is anchored to. Optionally filter by kind or topic.",
+            description: "List the facts imported into a corpus (see docs/facts.md), with the entities each is anchored to and, with a knowledge-base build, each fact's status and observations. Optionally filter by kind or topic. With `require_status`, a fact whose status differs is returned as {\"refused\": {\"fact\", \"status\"}} instead of its value.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "corpus_id": { "type": "string", "description": "The corpus identifier." },
                     "kind": { "type": "string", "description": "Only facts of this kind (variable, table, routine, region, constant, variant, platform, ...)." },
-                    "topic": { "type": "string", "description": "Only facts of this topic." }
+                    "topic": { "type": "string", "description": "Only facts of this topic." },
+                    "require_status": { "type": "string", "description": "verified, inferred, contradicted or open: refuse facts with another status." }
                 },
                 "required": ["corpus_id"]
+            }),
+        },
+        ToolDesc {
+            name: "fact",
+            description: "One fact or claim (by id or address) from the latest knowledge-base build, with its status (verified, inferred, contradicted, open), its base status, its check and the observations behind it (run, frames, artifact file and sha256, states, detail). With `require_status` and a different status, returns {\"refused\": {\"fact\", \"status\"}} instead of the value.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "corpus_id": { "type": "string" },
+                    "fact": { "type": "string", "description": "A fact or claim id, or an address." },
+                    "require_status": { "type": "string", "description": "verified, inferred, contradicted or open." }
+                },
+                "required": ["corpus_id", "fact"]
             }),
         },
         ToolDesc {

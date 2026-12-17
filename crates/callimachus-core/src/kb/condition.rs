@@ -3,7 +3,9 @@
 //! Composites: `{"all":[c...]}`, `{"any":[c...]}`, `{"not":c}`.
 //! Leaves: `{"var": ID, OP: V}` with `OP` one of `eq ne lt le gt ge`
 //! (integer), `in` (list), `bits_set` / `bits_clear` (integer mask), and
-//! `{"var":"input","held":"b"}` for one button.
+//! `{"var":"input","held":"b"}` for one button. Claims may also use
+//! `{"state": NAME}`, which holds when the run state satisfies the named
+//! state's condition; [`Condition::expand_states`] replaces it before evaluation.
 
 use std::collections::BTreeSet;
 
@@ -20,7 +22,12 @@ pub enum Condition {
     All(Vec<Condition>),
     Any(Vec<Condition>),
     Not(Box<Condition>),
-    Leaf { var: String, test: Test },
+    Leaf {
+        var: String,
+        test: Test,
+    },
+    /// `{"state": NAME}`: a named state (claims only; expanded before use).
+    State(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +138,23 @@ impl Condition {
                 &format!("{path}.not"),
             )?)));
         }
+        if let Some(v) = obj.get("state") {
+            if obj.len() != 1 {
+                return Err(err(path, "`state` must be the only key"));
+            }
+            return match v.as_str().filter(|s| !s.is_empty()) {
+                Some(name) => Ok(Condition::State(name.to_string())),
+                None => Err(err(&format!("{path}.state"), "expected a state name")),
+            };
+        }
         let var = match obj.get("var") {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             Some(_) => return Err(err(&format!("{path}.var"), "expected a variable id")),
             None => {
-                return Err(err(path, "expected `all`, `any`, `not` or a `var` leaf"));
+                return Err(err(
+                    path,
+                    "expected `all`, `any`, `not`, a `var` leaf or a `state` leaf",
+                ));
             }
         };
         let mut ops = obj.keys().filter(|k| k.as_str() != "var");
@@ -212,7 +231,53 @@ impl Condition {
             Condition::Leaf { var, .. } => {
                 out.insert(var.clone());
             }
+            Condition::State(_) => {}
         }
+    }
+
+    /// Named states the condition refers to through `{"state": NAME}` leaves.
+    pub fn state_names(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_states(&mut out);
+        out
+    }
+
+    fn collect_states(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Condition::All(cs) | Condition::Any(cs) => {
+                cs.iter().for_each(|c| c.collect_states(out))
+            }
+            Condition::Not(c) => c.collect_states(out),
+            Condition::Leaf { .. } => {}
+            Condition::State(name) => {
+                out.insert(name.clone());
+            }
+        }
+    }
+
+    /// Replace every `{"state": NAME}` leaf with that named state's condition.
+    /// `lookup` returns `None` for an unknown name, which is an error.
+    pub fn expand_states(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<Condition>,
+    ) -> Result<Condition, String> {
+        Ok(match self {
+            Condition::All(cs) => Condition::All(
+                cs.iter()
+                    .map(|c| c.expand_states(lookup))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Condition::Any(cs) => Condition::Any(
+                cs.iter()
+                    .map(|c| c.expand_states(lookup))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Condition::Not(c) => Condition::Not(Box::new(c.expand_states(lookup)?)),
+            Condition::Leaf { .. } => self.clone(),
+            Condition::State(name) => {
+                lookup(name).ok_or_else(|| format!("unknown named state `{name}`"))?
+            }
+        })
     }
 
     /// Variable ids with their JSON path inside the condition (`$` = root).
@@ -234,10 +299,12 @@ impl Condition {
                 .for_each(|(i, c)| c.collect_paths(&format!("{path}.any[{i}]"), out)),
             Condition::Not(c) => c.collect_paths(&format!("{path}.not"), out),
             Condition::Leaf { var, .. } => out.push((var.clone(), format!("{path}.var"))),
+            Condition::State(_) => {}
         }
     }
 
-    /// Evaluate with `value_of(var)`. `None` when a variable has no value.
+    /// Evaluate with `value_of(var)`. `None` when a variable has no value
+    /// (or a `state` leaf was not expanded).
     pub fn eval(&self, value_of: &dyn Fn(&str) -> Option<i64>) -> Option<bool> {
         Some(match self {
             Condition::All(cs) => {
@@ -255,6 +322,7 @@ impl Condition {
                 any
             }
             Condition::Not(c) => !c.eval(value_of)?,
+            Condition::State(_) => return None,
             Condition::Leaf { var, test } => {
                 let v = value_of(var)?;
                 match test {

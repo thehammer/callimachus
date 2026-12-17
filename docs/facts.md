@@ -63,6 +63,23 @@ An `affects` edge takes the lower of the variant's and the target fact's
 score. `entity` output carries the label on each `reference` and `variant`
 entry, and text output marks non-confirmed ones, e.g. `(inferred)`.
 
+### Confidence and status
+
+A fact's `confidence` is what its source says. Its **status** is what the knowledge base can
+show (see [knowledge-base.md](knowledge-base.md#claims-and-statuses)): every current fact is a
+claim, and a `calli kb build` gives it exactly one status.
+
+| Confidence | Status without an observation | With observations |
+|---|---|---|
+| `unknown` | open | verified or contradicted by a check |
+| `inferred` | inferred | verified or contradicted by a check |
+| `confirmed` | inferred, and listed for review ("confirmed in the facts, no resolving observation") | verified or contradicted by a check |
+
+A `confirmed` label alone never verifies a fact: only an observation from a resolved,
+unperturbed evidence run does. Checks are attached to facts in a claims file's `checks[]`;
+`table` facts with a `count` and a `code` object get a `table_count` check automatically. Once a
+corpus has a build, `entity` text shows the status instead of the confidence tag.
+
 ### Import warnings
 
 A variant whose `data.affects` names a fact id not in the import, or an

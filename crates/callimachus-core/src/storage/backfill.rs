@@ -1123,6 +1123,15 @@ impl StorageBackend for BackfillStorageWrapper {
     fn kb_snapshot_head(&self, corpus_id: &str) -> Result<Option<(i64, String)>> {
         self.inner.kb_snapshot_head(corpus_id)
     }
+    fn kb_run_cache_get(&self, corpus_id: &str, key: &str) -> Result<Option<String>> {
+        self.inner.kb_run_cache_get(corpus_id, key)
+    }
+    fn kb_run_cache_put(&self, corpus_id: &str, key: &str, body: &str) -> Result<()> {
+        self.inner.kb_run_cache_put(corpus_id, key, body)
+    }
+    fn kb_run_cache_retain(&self, corpus_id: &str, keep: &[String]) -> Result<usize> {
+        self.inner.kb_run_cache_retain(corpus_id, keep)
+    }
 
     // ── Backfill history writes (delegate to inner) ───────────────────────────
 

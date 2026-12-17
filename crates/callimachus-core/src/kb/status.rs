@@ -1,0 +1,556 @@
+//! Statuses: every claim gets exactly one of verified, inferred,
+//! contradicted or open, with the observations behind it. Also the routine
+//! statuses and the reasons for unreached code.
+//!
+//! Rules (K4.1): a counted contradicting observation → contradicted; else a
+//! counted supporting one → verified; else the base status. An observation
+//! from a run whose pokes touch a variable the claim depends on is
+//! perturbed: shown, never counted. An LLM never verifies anything.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::json;
+
+use crate::corrections::address::{apply_mask, parse_address};
+
+use super::checks::{Check, EvalContext, TableRef};
+use super::claims::{ClaimSet, ParsedCheck, Reason};
+use super::condition::INPUT_VAR;
+use super::config::KbConfig;
+use super::coverage::{FactInput, RunInput};
+use super::evidence::EvidenceRun;
+use super::snapshot::*;
+
+/// The LLM artifacts of the corpus: never claims, always inferred.
+#[derive(Debug, Clone, Default)]
+pub struct LlmArtifacts {
+    /// Summaries, purposes and contracts in the corpus.
+    pub count: u64,
+    /// Entity ids with an LLM purpose.
+    pub purposes: BTreeSet<String>,
+}
+
+/// Inputs of the claims step, run after the coverage join.
+pub struct ClaimsInput<'a> {
+    pub facts: &'a [FactInput],
+    pub claims: &'a ClaimSet,
+    pub reasons: &'a [Reason],
+    pub config: &'a KbConfig,
+    pub runs: &'a [RunInput],
+    /// An `about` entry → entity ids (empty when it does not resolve).
+    pub resolve_about: &'a dyn Fn(&str) -> Vec<String>,
+    pub llm: &'a LlmArtifacts,
+}
+
+/// Base status of a fact (no observation): `unknown` → open, otherwise
+/// inferred (a `confirmed` fact is verified only through an observation).
+pub fn fact_base(confidence: &str) -> Status {
+    match confidence {
+        "unknown" => Status::Open,
+        _ => Status::Inferred,
+    }
+}
+
+/// Base status of a claims-file claim: `external` without a check is open;
+/// everything else is inferred.
+pub fn claim_base(origin: &str, has_check: bool) -> Status {
+    if origin == "external" && !has_check {
+        Status::Open
+    } else {
+        Status::Inferred
+    }
+}
+
+/// The final status from the base and the counted (unperturbed) records.
+pub fn final_status(base: Status, evidence: &[EvidenceRecord]) -> Status {
+    let counted = || evidence.iter().filter(|e| !e.perturbed);
+    if counted().any(|e| e.effect == Effect::Contradicts) {
+        Status::Contradicted
+    } else if counted().any(|e| e.effect == Effect::Supports) {
+        Status::Verified
+    } else {
+        base
+    }
+}
+
+/// True for a `table` fact with a `count` and a `code` object: it gets an
+/// automatic `table_count` check.
+fn auto_table_count(f: &FactInput) -> Option<ParsedCheck> {
+    let fact = &f.fact;
+    if fact.kind != "table" || !fact.data.get("code").is_some_and(|c| c.is_object()) {
+        return None;
+    }
+    let count = match fact.data.get("count")? {
+        serde_json::Value::String(s) => parse_address(s).or_else(|| s.parse().ok())?,
+        v => v.as_u64()?,
+    };
+    (count > 0).then(|| ParsedCheck {
+        check: Check::TableCount {
+            table: TableRef::Fact(fact.id.clone()),
+            count,
+        },
+        source: json!({"table_count": {"table": fact.id, "count": count}}),
+    })
+}
+
+/// The masked byte range `[start, end)` a variable fact occupies.
+fn variable_ranges(facts: &[FactInput], mask: Option<u64>) -> BTreeMap<String, (u64, u64)> {
+    facts
+        .iter()
+        .filter(|f| f.fact.kind == "variable")
+        .filter_map(|f| {
+            let a = apply_mask(parse_address(f.fact.address()?)?, mask);
+            let size = match f.fact.data.get("size") {
+                Some(serde_json::Value::String(s)) => parse_address(s).or_else(|| s.parse().ok()),
+                Some(v) => v.as_u64(),
+                None => None,
+            }
+            .unwrap_or(1)
+            .max(1);
+            Some((f.fact.id.clone(), (a, a.saturating_add(size))))
+        })
+        .collect()
+}
+
+/// True when the run's pokes touch any of `vars` (by name or by address).
+fn perturbs(
+    run: &EvidenceRun,
+    vars: &BTreeSet<String>,
+    ranges: &BTreeMap<String, (u64, u64)>,
+    mask: Option<u64>,
+) -> bool {
+    run.pokes.iter().any(|p| {
+        if p.variables.iter().any(|v| vars.contains(v)) {
+            return true;
+        }
+        let start = apply_mask(p.address, mask);
+        let end = start.saturating_add(u64::from(p.size.max(1)));
+        vars.iter()
+            .filter(|v| v.as_str() != INPUT_VAR)
+            .filter_map(|v| ranges.get(v))
+            .any(|&(a, b)| a < end && start < b)
+    })
+}
+
+/// A claim before evaluation.
+struct Pending {
+    entry: ClaimEntry,
+    check: Option<(Check, Vec<String>)>,
+}
+
+/// Evaluate every claim against the runs and fill in the claims, routine
+/// statuses, reasons and review items of `s` (after the coverage join).
+pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
+    let mask = s.address_mask;
+    s.state_sources = input
+        .config
+        .states
+        .iter()
+        .map(|st| (st.name.clone(), st.source.clone()))
+        .collect();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for f in input.facts {
+        let fact = &f.fact;
+        let (check, depends_on, file, auto) = match input.claims.checks.get(&fact.id) {
+            Some(c) => (
+                Some(c.check.clone()),
+                c.depends_on.clone(),
+                Some(c.file.clone()),
+                false,
+            ),
+            None => (auto_table_count(f), vec![], None, true),
+        };
+        pending.push(Pending {
+            entry: ClaimEntry {
+                id: fact.id.clone(),
+                origin: "fact".into(),
+                kind: Some(fact.kind.clone()),
+                source: None,
+                file,
+                topic: fact.topic.clone(),
+                text: fact.summary.clone(),
+                confidence: Some(fact.confidence.clone()),
+                anchors: f.anchors.clone(),
+                addresses: fact
+                    .address()
+                    .and_then(parse_address)
+                    .map(|a| vec![apply_mask(a, mask)])
+                    .unwrap_or_default(),
+                unresolved_about: vec![],
+                check: check.as_ref().map(|c| c.source.clone()),
+                check_auto: auto && check.is_some(),
+                variables: vec![],
+                base: fact_base(&fact.confidence),
+                status: Status::Open,
+                evidence: vec![],
+                supporting_runs: 0,
+                supporting_states: vec![],
+                perturbed_runs: vec![],
+                not_evaluable: vec![],
+            },
+            check: check.map(|c| (c.check, depends_on)),
+        });
+    }
+    for c in input.claims.claims.values() {
+        let mut anchors = BTreeSet::new();
+        let mut unresolved = Vec::new();
+        for a in &c.about {
+            let ids = (input.resolve_about)(a);
+            if ids.is_empty() {
+                unresolved.push(a.clone());
+                warnings.push(format!("claim {}: about {a:?} resolves to nothing", c.id));
+            }
+            anchors.extend(ids);
+        }
+        pending.push(Pending {
+            entry: ClaimEntry {
+                id: c.id.clone(),
+                origin: c.origin.clone(),
+                kind: None,
+                source: c.source.clone(),
+                file: Some(c.file.clone()),
+                topic: c.topic.clone(),
+                text: c.text.clone(),
+                confidence: None,
+                anchors: anchors.into_iter().collect(),
+                addresses: c
+                    .about
+                    .iter()
+                    .filter(|a| a.starts_with("0x") || a.starts_with("0X"))
+                    .filter_map(|a| parse_address(a))
+                    .map(|a| apply_mask(a, mask))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                unresolved_about: unresolved,
+                check: c.check.as_ref().map(|k| k.source.clone()),
+                check_auto: false,
+                variables: vec![],
+                base: claim_base(&c.origin, c.check.is_some()),
+                status: Status::Open,
+                evidence: vec![],
+                supporting_runs: 0,
+                supporting_states: vec![],
+                perturbed_runs: vec![],
+                not_evaluable: vec![],
+            },
+            check: c.check.clone().map(|k| (k.check, c.depends_on.clone())),
+        });
+    }
+
+    let ranges = variable_ranges(input.facts, mask);
+    let table_address = |id: &str| -> Option<u64> {
+        input
+            .facts
+            .iter()
+            .find(|f| f.fact.id == id)
+            .and_then(|f| f.fact.address())
+            .and_then(parse_address)
+            .map(|a| apply_mask(a, mask))
+    };
+    let mut resolved: Vec<&EvidenceRun> = input
+        .runs
+        .iter()
+        .filter_map(|r| match r {
+            RunInput::Resolved(r) => Some(r.as_ref()),
+            RunInput::Unresolved { .. } => None,
+        })
+        .collect();
+    resolved.sort_by(|a, b| a.id.cmp(&b.id));
+    let empty = BTreeMap::new();
+    let mut review: Vec<ReviewItem> = Vec::new();
+
+    let mut claims: Vec<ClaimEntry> = Vec::new();
+    for p in pending {
+        let mut e = p.entry;
+        if let Some((check, depends_on)) = &p.check {
+            let mut vars = check.variables(input.config);
+            vars.extend(depends_on.iter().cloned());
+            e.variables = vars.iter().cloned().collect();
+            let mut below: Option<u32> = None;
+            let mut evaluable = 0;
+            for run in &resolved {
+                let named = s
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run.id)
+                    .map_or(&empty, |r| &r.named);
+                let ctx = EvalContext {
+                    config: input.config,
+                    variables: &s.variables,
+                    mask,
+                    named,
+                    dispatch: &s.dispatch,
+                    table_address: &table_address,
+                };
+                let outcome = match check.evaluate(run, &ctx) {
+                    Ok(o) => o,
+                    Err(reason) => {
+                        e.not_evaluable.push(NotEvaluable {
+                            run: run.id.clone(),
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                evaluable += 1;
+                let perturbed = perturbs(run, &vars, &ranges, mask);
+                if !perturbed && let Some(h) = outcome.below {
+                    below = Some(below.map_or(h, |b| b.max(h)));
+                }
+                for o in outcome.observations {
+                    e.evidence.push(EvidenceRecord {
+                        effect: o.effect,
+                        perturbed,
+                        run: run.id.clone(),
+                        first: o.first,
+                        last: o.last,
+                        file: o.file.to_string(),
+                        sha256: run
+                            .files
+                            .get(o.file)
+                            .map(|f| f.sha256.clone())
+                            .unwrap_or_default(),
+                        states: o.states,
+                        detail: o.detail,
+                    });
+                }
+            }
+            e.evidence.sort();
+            e.status = final_status(e.base, &e.evidence);
+            let supporting: Vec<&EvidenceRecord> = e
+                .evidence
+                .iter()
+                .filter(|r| !r.perturbed && r.effect == Effect::Supports)
+                .collect();
+            e.supporting_runs = supporting
+                .iter()
+                .map(|r| r.run.as_str())
+                .collect::<BTreeSet<_>>()
+                .len() as u32;
+            let states: BTreeSet<&str> = supporting
+                .iter()
+                .flat_map(|r| r.states.iter().map(String::as_str))
+                .collect();
+            e.supporting_states = s
+                .states
+                .iter()
+                .filter(|n| states.contains(n.as_str()))
+                .cloned()
+                .collect();
+            e.perturbed_runs = e
+                .evidence
+                .iter()
+                .filter(|r| r.perturbed)
+                .map(|r| r.run.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let counted = e.evidence.iter().any(|r| !r.perturbed);
+            if let (Some(h), false) = (below, counted) {
+                let count = match check {
+                    Check::TableCount { count, .. } => *count,
+                    _ => 0,
+                };
+                review.push(ReviewItem {
+                    kind: "table-count-below".into(),
+                    subject: e.id.clone(),
+                    detail: format!(
+                        "highest observed index {h} of claimed count {count}; not a contradiction"
+                    ),
+                });
+            }
+            if !resolved.is_empty() && evaluable == 0 {
+                review.push(ReviewItem {
+                    kind: "not-evaluable".into(),
+                    subject: e.id.clone(),
+                    detail: format!(
+                        "not evaluable in any run: {}",
+                        e.not_evaluable
+                            .iter()
+                            .map(|n| format!("{}: {}", n.run, n.reason))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                });
+            } else if evaluable > 0 && e.evidence.is_empty() && below.is_none() {
+                review.push(ReviewItem {
+                    kind: "no-observation".into(),
+                    subject: e.id.clone(),
+                    detail: format!("{} check: no run observed it", check.kind()),
+                });
+            }
+            if !e.perturbed_runs.is_empty() && !counted {
+                review.push(ReviewItem {
+                    kind: "perturbed-only".into(),
+                    subject: e.id.clone(),
+                    detail: format!(
+                        "observed only in runs poked on a variable it depends on: {}",
+                        e.perturbed_runs.join(", ")
+                    ),
+                });
+            }
+        } else {
+            e.status = e.base;
+        }
+        if e.confidence.as_deref() == Some("confirmed")
+            && !matches!(e.status, Status::Verified | Status::Contradicted)
+        {
+            review.push(ReviewItem {
+                kind: "confirmed-no-observation".into(),
+                subject: e.id.clone(),
+                detail: "confirmed in the facts, no resolving observation".into(),
+            });
+        }
+        if !e.unresolved_about.is_empty() {
+            review.push(ReviewItem {
+                kind: "unanchored".into(),
+                subject: e.id.clone(),
+                detail: format!("about does not resolve: {}", e.unresolved_about.join(", ")),
+            });
+        }
+        claims.push(e);
+    }
+    claims.sort_by(|a, b| a.id.cmp(&b.id));
+
+    routine_statuses(s, &claims, input.llm);
+    apply_reasons(s, input.reasons, &mut review);
+
+    review.sort();
+    review.dedup();
+    warnings.sort();
+    warnings.dedup();
+    s.claims = claims;
+    s.review = review;
+    s.warnings = warnings;
+    s.llm_artifacts = input.llm.count;
+}
+
+/// Each routine's role claim and status: an anchored `routine` fact, else a
+/// claims-file claim about it, else `inferred` with an LLM purpose, else `open`.
+fn routine_statuses(s: &mut Snapshot, claims: &[ClaimEntry], llm: &LlmArtifacts) {
+    for r in &mut s.routines {
+        let role = claims
+            .iter()
+            .find(|c| c.kind.as_deref() == Some("routine") && c.is_about(&r.entity_id))
+            .or_else(|| {
+                claims
+                    .iter()
+                    .find(|c| c.origin != "fact" && c.is_about(&r.entity_id))
+            });
+        r.llm_purpose = llm.purposes.contains(&r.entity_id);
+        match role {
+            Some(c) => {
+                r.role = Some(c.id.clone());
+                r.status = c.status;
+            }
+            None => {
+                r.role = None;
+                r.status = if r.llm_purpose {
+                    Status::Inferred
+                } else {
+                    Status::Open
+                };
+            }
+        }
+    }
+}
+
+fn given(r: &Reason) -> GivenReason {
+    GivenReason {
+        target: r.target,
+        kind: r.kind.clone(),
+        basis: r.basis.clone(),
+        reason: r.reason.clone(),
+        by: r.by.clone(),
+        evidence: r.evidence.clone(),
+    }
+}
+
+/// Attach reasons to blocks and routines. A block takes its own reason, else
+/// its routine's. A reason for code that runs is a review item.
+fn apply_reasons(s: &mut Snapshot, reasons: &[Reason], review: &mut Vec<ReviewItem>) {
+    for r in &mut s.routines {
+        r.reasons.clear();
+        r.unreached = false;
+    }
+    for b in &mut s.blocks {
+        b.reason = None;
+    }
+    for reason in reasons {
+        let g = given(reason);
+        let target = fmt_addr(reason.target);
+        match reason.kind.as_str() {
+            "routine" => {
+                let Ok(i) = s
+                    .routines
+                    .binary_search_by_key(&reason.target, |r| r.address)
+                else {
+                    review.push(ReviewItem {
+                        kind: "reason-target-unknown".into(),
+                        subject: target,
+                        detail: "reason for a routine that is not in the code map".into(),
+                    });
+                    continue;
+                };
+                let routine = &mut s.routines[i];
+                if routine.reached {
+                    review.push(ReviewItem {
+                        kind: "reason-for-running-code".into(),
+                        subject: target.clone(),
+                        detail: format!(
+                            "reason given for code that runs: routine {}",
+                            routine.name
+                        ),
+                    });
+                }
+                routine.reasons.push(g.clone());
+                for &b in &routine.blocks {
+                    if s.blocks[b]
+                        .reason
+                        .as_ref()
+                        .is_none_or(|x| x.kind == "routine")
+                    {
+                        s.blocks[b].reason = Some(g.clone());
+                    }
+                }
+            }
+            _ => {
+                let Some(bi) = s.blocks.iter().position(|b| b.start == reason.target) else {
+                    review.push(ReviewItem {
+                        kind: "reason-target-unknown".into(),
+                        subject: target,
+                        detail: "reason for a block that is not in the code map".into(),
+                    });
+                    continue;
+                };
+                if s.blocks[bi].reached {
+                    review.push(ReviewItem {
+                        kind: "reason-for-running-code".into(),
+                        subject: target.clone(),
+                        detail: "reason given for code that runs: block".into(),
+                    });
+                }
+                s.blocks[bi].reason = Some(g.clone());
+                let f = s.blocks[bi].function;
+                if let Ok(i) = s.routines.binary_search_by_key(&f, |r| r.address) {
+                    s.routines[i].reasons.push(g);
+                }
+            }
+        }
+    }
+    for r in &mut s.routines {
+        r.unreached = !r.reached && !r.reasons.is_empty();
+    }
+}
+
+/// True when a static-only block has a reason that is enough: `shown` or
+/// `waiver` in a player-facing routine, any basis elsewhere.
+pub fn reason_enough(block: &Block, player_facing: bool) -> bool {
+    match &block.reason {
+        None => false,
+        Some(r) => !player_facing || r.basis == "shown" || r.basis == "waiver",
+    }
+}
