@@ -1399,9 +1399,9 @@ impl StorageBackend for SqliteBackend {
             "INSERT OR IGNORE INTO summaries_history
              (id, corpus_id, target_kind, target_id, depth, text,
               model, model_tier, generated_at,
-              derived_at_kind, derived_at_sha,
+              derived_at_kind, derived_at_sha, grounding_hash,
               superseded_at_sha, superseded_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'concrete',?10,?11,?12)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'concrete',?10,?13,?11,?12)",
             rusqlite::params![
                 summary.id,
                 summary.corpus_id,
@@ -1415,6 +1415,7 @@ impl StorageBackend for SqliteBackend {
                 derived_at_sha,
                 superseded_at_sha,
                 now,
+                summary.grounding_hash,
             ],
         )?;
         Ok(())
@@ -1431,9 +1432,9 @@ impl StorageBackend for SqliteBackend {
         guard.conn().execute(
             "INSERT OR IGNORE INTO entity_purposes_history
              (entity_id, corpus_id, purpose, model, model_tier, generated_at,
-              derived_at_kind, derived_at_sha,
+              derived_at_kind, derived_at_sha, grounding_hash,
               superseded_at_sha, superseded_at)
-             VALUES (?1,?2,?3,?4,?5,?6,'concrete',?7,?8,?9)",
+             VALUES (?1,?2,?3,?4,?5,?6,'concrete',?7,?10,?8,?9)",
             rusqlite::params![
                 purpose.entity_id,
                 purpose.corpus_id,
@@ -1444,6 +1445,7 @@ impl StorageBackend for SqliteBackend {
                 derived_at_sha,
                 superseded_at_sha,
                 now,
+                purpose.grounding_hash,
             ],
         )?;
         Ok(())
@@ -1469,9 +1471,9 @@ impl StorageBackend for SqliteBackend {
               is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
               panic_call_count, debt_markers, assumptions, risks,
               intent_gap, caller_notes, model, model_tier, generated_at,
-              derived_at_kind, derived_at_sha,
+              derived_at_kind, derived_at_sha, grounding_hash,
               superseded_at_sha, superseded_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,'concrete',?22,?23,?24)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,'concrete',?22,?25,?23,?24)",
             rusqlite::params![
                 contract.entity_id,
                 contract.corpus_id,
@@ -1497,6 +1499,7 @@ impl StorageBackend for SqliteBackend {
                 derived_at_sha,
                 superseded_at_sha,
                 now,
+                contract.grounding_hash,
             ],
         )?;
         Ok(())

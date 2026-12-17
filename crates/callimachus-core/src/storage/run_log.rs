@@ -5,11 +5,19 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PassStats {
     pub processed: u64,
     pub skipped: u64,
     pub failed: u64,
+    /// Entities re-derived because their grounding changed since the existing
+    /// artifact was made (also counted in `processed`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restaled: u64,
     pub tokens_in: Option<u64>,
     pub tokens_out: Option<u64>,
     pub cost_usd: Option<f64>,
