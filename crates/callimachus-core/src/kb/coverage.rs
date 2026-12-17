@@ -581,6 +581,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
     }
     let mut bytes = Bytes {
         size: code.program_size,
+        overlaps,
         ..Default::default()
     };
     for (class, ranges) in class_ranges.iter().enumerate() {

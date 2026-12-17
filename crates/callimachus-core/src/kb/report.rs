@@ -59,7 +59,7 @@ pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -888,14 +888,15 @@ pub fn expand_text(snap: &Snapshot, key: &str, opts: &ExpandOptions) -> Result<S
                 a.iter()
                     .map(|x| format!("{} by {}", s(x, "topic"), s(x, "basis")))
                     .collect::<Vec<_>>()
-                    .join(", ")
             })
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" [{}]", v.join(", ")))
             .unwrap_or_default()
     };
     for it in &items {
         let line = match key {
             k if k.starts_with("routines.") => format!(
-                "{} {} [{}] blocks {}/{} reached{}; first {}",
+                "{} {}{} blocks {}/{} reached{}; first {}",
                 s(it, "address"),
                 s(it, "name"),
                 tags(&it["topics"]),
@@ -909,7 +910,7 @@ pub fn expand_text(snap: &Snapshot, key: &str, opts: &ExpandOptions) -> Result<S
                 first_text(&it["first"])
             ),
             "blocks.static-only" => format!(
-                "{}-{} in {} {} [{}]",
+                "{}-{} in {} {}{}",
                 s(it, "start"),
                 s(it, "end"),
                 s(it, "function"),

@@ -10,6 +10,8 @@ pub mod index;
 pub mod ingest;
 pub mod inspect;
 pub mod kb;
+#[cfg(test)]
+mod kb_tests;
 pub mod link;
 pub mod mcp;
 pub mod pinakes;
