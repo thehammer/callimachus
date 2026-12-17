@@ -35,6 +35,16 @@ fn no_build(corpus_id: &str) -> String {
 }
 
 impl QueryService {
+    /// An entity's canonical name, or its id when it is not stored.
+    fn entity_name(&self, id: &str) -> String {
+        self.backend()
+            .entity_get_by_id(id)
+            .ok()
+            .flatten()
+            .map(|e| e.canonical_name)
+            .unwrap_or_else(|| id.to_string())
+    }
+
     /// The latest snapshot of a corpus, cached by its sequence and input digest.
     pub fn kb_latest(&self, corpus_id: &str) -> anyhow::Result<Option<Arc<Loaded>>> {
         let Some(head) = self.backend().kb_snapshot_head(corpus_id)? else {
@@ -548,13 +558,7 @@ impl QueryService {
         if statics.is_empty() && !is_data {
             return None;
         }
-        let name_of = |id: &str| {
-            db.entity_get_by_id(id)
-                .ok()
-                .flatten()
-                .map(|e| e.canonical_name)
-                .unwrap_or_else(|| id.to_string())
-        };
+        let name_of = |id: &str| self.entity_name(id);
         let mut readers: Vec<Value> = Vec::new();
         let mut writers: Vec<Value> = Vec::new();
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -617,13 +621,7 @@ impl QueryService {
         if routines.is_empty() {
             return None;
         }
-        let name_of = |id: &str| {
-            db.entity_get_by_id(id)
-                .ok()
-                .flatten()
-                .map(|e| e.canonical_name)
-                .unwrap_or_else(|| id.to_string())
-        };
+        let name_of = |id: &str| self.entity_name(id);
         // A variable's writers, each with where it was observed.
         let writers_of = |var: &str| -> Vec<Value> {
             let mut seen = BTreeSet::new();

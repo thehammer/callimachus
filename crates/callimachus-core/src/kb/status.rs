@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::corrections::address::{apply_mask, parse_address};
 
 use super::checks::{Check, EvalContext, TableRef};
-use super::claims::{ClaimSet, ParsedCheck, Reason};
+use super::claims::{ClaimSet, FileClaim, ParsedCheck, Reason};
 use super::condition::INPUT_VAR;
 use super::config::KbConfig;
 use super::coverage::{FactInput, RunInput};
@@ -138,6 +138,307 @@ struct Pending {
     check: Option<(Check, Vec<String>)>,
 }
 
+/// The pending entry of a fact: its own check, else the automatic table count.
+fn fact_pending(f: &FactInput, input: &ClaimsInput, mask: Option<u64>) -> Pending {
+    let fact = &f.fact;
+    let (check, depends_on, file, auto) = match input.claims.checks.get(&fact.id) {
+        Some(c) => (
+            Some(c.check.clone()),
+            c.depends_on.clone(),
+            Some(c.file.clone()),
+            false,
+        ),
+        None => (auto_table_count(f), vec![], None, true),
+    };
+    Pending {
+        entry: ClaimEntry {
+            id: fact.id.clone(),
+            origin: "fact".into(),
+            kind: Some(fact.kind.clone()),
+            source: None,
+            file,
+            topic: fact.topic.clone(),
+            text: fact.summary.clone(),
+            confidence: Some(fact.confidence.clone()),
+            anchors: f.anchors.clone(),
+            addresses: fact
+                .address()
+                .and_then(parse_address)
+                .map(|a| vec![apply_mask(a, mask)])
+                .unwrap_or_default(),
+            unresolved_about: vec![],
+            check: check.as_ref().map(|c| c.source.clone()),
+            check_auto: auto && check.is_some(),
+            variables: vec![],
+            base: fact_base(&fact.confidence),
+            status: Status::Open,
+            evidence: vec![],
+            supporting_runs: 0,
+            supporting_states: vec![],
+            perturbed_runs: vec![],
+            not_evaluable: vec![],
+        },
+        check: check.map(|c| (c.check, depends_on)),
+    }
+}
+
+/// The pending entry of a claims-file claim; an `about` that resolves to
+/// nothing is listed on the entry and warned about.
+fn claim_pending(
+    c: &FileClaim,
+    input: &ClaimsInput,
+    mask: Option<u64>,
+    warnings: &mut Vec<String>,
+) -> Pending {
+    let mut anchors = BTreeSet::new();
+    let mut unresolved = Vec::new();
+    for a in &c.about {
+        let ids = (input.resolve_about)(a);
+        if ids.is_empty() {
+            unresolved.push(a.clone());
+            warnings.push(format!("claim {}: about {a:?} resolves to nothing", c.id));
+        }
+        anchors.extend(ids);
+    }
+    Pending {
+        entry: ClaimEntry {
+            id: c.id.clone(),
+            origin: c.origin.clone(),
+            kind: None,
+            source: c.source.clone(),
+            file: Some(c.file.clone()),
+            topic: c.topic.clone(),
+            text: c.text.clone(),
+            confidence: None,
+            anchors: anchors.into_iter().collect(),
+            addresses: c
+                .about
+                .iter()
+                .filter(|a| a.starts_with("0x") || a.starts_with("0X"))
+                .filter_map(|a| parse_address(a))
+                .map(|a| apply_mask(a, mask))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            unresolved_about: unresolved,
+            check: c.check.as_ref().map(|k| k.source.clone()),
+            check_auto: false,
+            variables: vec![],
+            base: claim_base(&c.origin, c.check.is_some()),
+            status: Status::Open,
+            evidence: vec![],
+            supporting_runs: 0,
+            supporting_states: vec![],
+            perturbed_runs: vec![],
+            not_evaluable: vec![],
+        },
+        check: c.check.clone().map(|k| (k.check, c.depends_on.clone())),
+    }
+}
+
+/// What every check is evaluated against: the snapshot so far and the runs.
+struct Evaluator<'a> {
+    s: &'a Snapshot,
+    input: &'a ClaimsInput<'a>,
+    /// The resolved runs, by id.
+    runs: Vec<&'a EvidenceRun>,
+    ranges: BTreeMap<String, (u64, u64)>,
+    table_address: &'a dyn Fn(&str) -> Option<u64>,
+}
+
+impl Evaluator<'_> {
+    /// Evaluate a claim's check in every run: its evidence, status and the
+    /// review items its observations raise.
+    fn evaluate(
+        &self,
+        e: &mut ClaimEntry,
+        check: &Check,
+        depends_on: &[String],
+        review: &mut Vec<ReviewItem>,
+    ) {
+        let mut vars = check.variables(self.input.config);
+        vars.extend(depends_on.iter().cloned());
+        e.variables = vars.iter().cloned().collect();
+        let (below, evaluable) = self.observe(e, check, &vars);
+        e.evidence.sort();
+        e.status = final_status(e.base, &e.evidence);
+        self.summarize(e);
+        review_check(e, check, below, evaluable, !self.runs.is_empty(), review);
+    }
+
+    /// Run the check over every run, appending evidence and not-evaluable
+    /// runs to `e`. Returns the highest unperturbed `below` and the number of
+    /// runs that could evaluate the check.
+    fn observe(
+        &self,
+        e: &mut ClaimEntry,
+        check: &Check,
+        vars: &BTreeSet<String>,
+    ) -> (Option<u32>, usize) {
+        let mask = self.s.address_mask;
+        let empty = BTreeMap::new();
+        let mut below: Option<u32> = None;
+        let mut evaluable = 0;
+        for run in &self.runs {
+            let named = self
+                .s
+                .runs
+                .iter()
+                .find(|r| r.id == run.id)
+                .map_or(&empty, |r| &r.named);
+            let ctx = EvalContext {
+                config: self.input.config,
+                variables: &self.s.variables,
+                mask,
+                named,
+                dispatch: &self.s.dispatch,
+                table_address: self.table_address,
+            };
+            let outcome = match check.evaluate(run, &ctx) {
+                Ok(o) => o,
+                Err(reason) => {
+                    e.not_evaluable.push(NotEvaluable {
+                        run: run.id.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+            };
+            evaluable += 1;
+            let perturbed = perturbs(run, vars, &self.ranges, mask);
+            if !perturbed && let Some(h) = outcome.below {
+                below = Some(below.map_or(h, |b| b.max(h)));
+            }
+            for o in outcome.observations {
+                e.evidence.push(EvidenceRecord {
+                    effect: o.effect,
+                    perturbed,
+                    run: run.id.clone(),
+                    first: o.first,
+                    last: o.last,
+                    file: o.file.to_string(),
+                    sha256: run
+                        .files
+                        .get(o.file)
+                        .map(|f| f.sha256.clone())
+                        .unwrap_or_default(),
+                    states: o.states,
+                    detail: o.detail,
+                });
+            }
+        }
+        (below, evaluable)
+    }
+
+    /// Supporting runs and states and perturbed runs, from the evidence.
+    fn summarize(&self, e: &mut ClaimEntry) {
+        let supporting: Vec<&EvidenceRecord> = e
+            .evidence
+            .iter()
+            .filter(|r| !r.perturbed && r.effect == Effect::Supports)
+            .collect();
+        let runs = supporting
+            .iter()
+            .map(|r| r.run.as_str())
+            .collect::<BTreeSet<_>>()
+            .len() as u32;
+        let states: BTreeSet<&str> = supporting
+            .iter()
+            .flat_map(|r| r.states.iter().map(String::as_str))
+            .collect();
+        let supporting_states = self
+            .s
+            .states
+            .iter()
+            .filter(|n| states.contains(n.as_str()))
+            .cloned()
+            .collect();
+        let perturbed_runs = e
+            .evidence
+            .iter()
+            .filter(|r| r.perturbed)
+            .map(|r| r.run.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        e.supporting_runs = runs;
+        e.supporting_states = supporting_states;
+        e.perturbed_runs = perturbed_runs;
+    }
+}
+
+/// The review items an evaluated check raises.
+fn review_check(
+    e: &ClaimEntry,
+    check: &Check,
+    below: Option<u32>,
+    evaluable: usize,
+    any_run: bool,
+    review: &mut Vec<ReviewItem>,
+) {
+    let counted = e.evidence.iter().any(|r| !r.perturbed);
+    if let (Some(h), false) = (below, counted) {
+        let count = check.claimed_count().unwrap_or(0);
+        review.push(ReviewItem {
+            kind: "table-count-below".into(),
+            subject: e.id.clone(),
+            detail: format!(
+                "highest observed index {h} of claimed count {count}; not a contradiction"
+            ),
+        });
+    }
+    if any_run && evaluable == 0 {
+        review.push(ReviewItem {
+            kind: "not-evaluable".into(),
+            subject: e.id.clone(),
+            detail: format!(
+                "not evaluable in any run: {}",
+                e.not_evaluable
+                    .iter()
+                    .map(|n| format!("{}: {}", n.run, n.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        });
+    } else if evaluable > 0 && e.evidence.is_empty() && below.is_none() {
+        review.push(ReviewItem {
+            kind: "no-observation".into(),
+            subject: e.id.clone(),
+            detail: format!("{} check: no run observed it", check.kind()),
+        });
+    }
+    if !e.perturbed_runs.is_empty() && !counted {
+        review.push(ReviewItem {
+            kind: "perturbed-only".into(),
+            subject: e.id.clone(),
+            detail: format!(
+                "observed only in runs poked on a variable it depends on: {}",
+                e.perturbed_runs.join(", ")
+            ),
+        });
+    }
+}
+
+/// The review items about a claim that hold whether or not it has a check.
+fn review_claim(e: &ClaimEntry, review: &mut Vec<ReviewItem>) {
+    if e.confidence.as_deref() == Some("confirmed")
+        && !matches!(e.status, Status::Verified | Status::Contradicted)
+    {
+        review.push(ReviewItem {
+            kind: "confirmed-no-observation".into(),
+            subject: e.id.clone(),
+            detail: "confirmed in the facts, no resolving observation".into(),
+        });
+    }
+    if !e.unresolved_about.is_empty() {
+        review.push(ReviewItem {
+            kind: "unanchored".into(),
+            subject: e.id.clone(),
+            detail: format!("about does not resolve: {}", e.unresolved_about.join(", ")),
+        });
+    }
+}
+
 /// Evaluate every claim against the runs and fill in the claims, routine
 /// statuses, reasons and review items of `s` (after the coverage join).
 pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
@@ -148,99 +449,20 @@ pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
         .iter()
         .map(|st| (st.name.clone(), st.source.clone()))
         .collect();
-    let mut pending: Vec<Pending> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let pending: Vec<Pending> = input
+        .facts
+        .iter()
+        .map(|f| fact_pending(f, input, mask))
+        .chain(
+            input
+                .claims
+                .claims
+                .values()
+                .map(|c| claim_pending(c, input, mask, &mut warnings)),
+        )
+        .collect();
 
-    for f in input.facts {
-        let fact = &f.fact;
-        let (check, depends_on, file, auto) = match input.claims.checks.get(&fact.id) {
-            Some(c) => (
-                Some(c.check.clone()),
-                c.depends_on.clone(),
-                Some(c.file.clone()),
-                false,
-            ),
-            None => (auto_table_count(f), vec![], None, true),
-        };
-        pending.push(Pending {
-            entry: ClaimEntry {
-                id: fact.id.clone(),
-                origin: "fact".into(),
-                kind: Some(fact.kind.clone()),
-                source: None,
-                file,
-                topic: fact.topic.clone(),
-                text: fact.summary.clone(),
-                confidence: Some(fact.confidence.clone()),
-                anchors: f.anchors.clone(),
-                addresses: fact
-                    .address()
-                    .and_then(parse_address)
-                    .map(|a| vec![apply_mask(a, mask)])
-                    .unwrap_or_default(),
-                unresolved_about: vec![],
-                check: check.as_ref().map(|c| c.source.clone()),
-                check_auto: auto && check.is_some(),
-                variables: vec![],
-                base: fact_base(&fact.confidence),
-                status: Status::Open,
-                evidence: vec![],
-                supporting_runs: 0,
-                supporting_states: vec![],
-                perturbed_runs: vec![],
-                not_evaluable: vec![],
-            },
-            check: check.map(|c| (c.check, depends_on)),
-        });
-    }
-    for c in input.claims.claims.values() {
-        let mut anchors = BTreeSet::new();
-        let mut unresolved = Vec::new();
-        for a in &c.about {
-            let ids = (input.resolve_about)(a);
-            if ids.is_empty() {
-                unresolved.push(a.clone());
-                warnings.push(format!("claim {}: about {a:?} resolves to nothing", c.id));
-            }
-            anchors.extend(ids);
-        }
-        pending.push(Pending {
-            entry: ClaimEntry {
-                id: c.id.clone(),
-                origin: c.origin.clone(),
-                kind: None,
-                source: c.source.clone(),
-                file: Some(c.file.clone()),
-                topic: c.topic.clone(),
-                text: c.text.clone(),
-                confidence: None,
-                anchors: anchors.into_iter().collect(),
-                addresses: c
-                    .about
-                    .iter()
-                    .filter(|a| a.starts_with("0x") || a.starts_with("0X"))
-                    .filter_map(|a| parse_address(a))
-                    .map(|a| apply_mask(a, mask))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                unresolved_about: unresolved,
-                check: c.check.as_ref().map(|k| k.source.clone()),
-                check_auto: false,
-                variables: vec![],
-                base: claim_base(&c.origin, c.check.is_some()),
-                status: Status::Open,
-                evidence: vec![],
-                supporting_runs: 0,
-                supporting_states: vec![],
-                perturbed_runs: vec![],
-                not_evaluable: vec![],
-            },
-            check: c.check.clone().map(|k| (k.check, c.depends_on.clone())),
-        });
-    }
-
-    let ranges = variable_ranges(input.facts, mask);
     let table_address = |id: &str| -> Option<u64> {
         input
             .facts
@@ -250,7 +472,7 @@ pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
             .and_then(parse_address)
             .map(|a| apply_mask(a, mask))
     };
-    let mut resolved: Vec<&EvidenceRun> = input
+    let mut runs: Vec<&EvidenceRun> = input
         .runs
         .iter()
         .filter_map(|r| match r {
@@ -258,159 +480,24 @@ pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
             RunInput::Unresolved { .. } => None,
         })
         .collect();
-    resolved.sort_by(|a, b| a.id.cmp(&b.id));
-    let empty = BTreeMap::new();
+    runs.sort_by(|a, b| a.id.cmp(&b.id));
     let mut review: Vec<ReviewItem> = Vec::new();
 
+    let evaluator = Evaluator {
+        s,
+        input,
+        runs,
+        ranges: variable_ranges(input.facts, mask),
+        table_address: &table_address,
+    };
     let mut claims: Vec<ClaimEntry> = Vec::new();
     for p in pending {
         let mut e = p.entry;
-        if let Some((check, depends_on)) = &p.check {
-            let mut vars = check.variables(input.config);
-            vars.extend(depends_on.iter().cloned());
-            e.variables = vars.iter().cloned().collect();
-            let mut below: Option<u32> = None;
-            let mut evaluable = 0;
-            for run in &resolved {
-                let named = s
-                    .runs
-                    .iter()
-                    .find(|r| r.id == run.id)
-                    .map_or(&empty, |r| &r.named);
-                let ctx = EvalContext {
-                    config: input.config,
-                    variables: &s.variables,
-                    mask,
-                    named,
-                    dispatch: &s.dispatch,
-                    table_address: &table_address,
-                };
-                let outcome = match check.evaluate(run, &ctx) {
-                    Ok(o) => o,
-                    Err(reason) => {
-                        e.not_evaluable.push(NotEvaluable {
-                            run: run.id.clone(),
-                            reason,
-                        });
-                        continue;
-                    }
-                };
-                evaluable += 1;
-                let perturbed = perturbs(run, &vars, &ranges, mask);
-                if !perturbed && let Some(h) = outcome.below {
-                    below = Some(below.map_or(h, |b| b.max(h)));
-                }
-                for o in outcome.observations {
-                    e.evidence.push(EvidenceRecord {
-                        effect: o.effect,
-                        perturbed,
-                        run: run.id.clone(),
-                        first: o.first,
-                        last: o.last,
-                        file: o.file.to_string(),
-                        sha256: run
-                            .files
-                            .get(o.file)
-                            .map(|f| f.sha256.clone())
-                            .unwrap_or_default(),
-                        states: o.states,
-                        detail: o.detail,
-                    });
-                }
-            }
-            e.evidence.sort();
-            e.status = final_status(e.base, &e.evidence);
-            let supporting: Vec<&EvidenceRecord> = e
-                .evidence
-                .iter()
-                .filter(|r| !r.perturbed && r.effect == Effect::Supports)
-                .collect();
-            e.supporting_runs = supporting
-                .iter()
-                .map(|r| r.run.as_str())
-                .collect::<BTreeSet<_>>()
-                .len() as u32;
-            let states: BTreeSet<&str> = supporting
-                .iter()
-                .flat_map(|r| r.states.iter().map(String::as_str))
-                .collect();
-            e.supporting_states = s
-                .states
-                .iter()
-                .filter(|n| states.contains(n.as_str()))
-                .cloned()
-                .collect();
-            e.perturbed_runs = e
-                .evidence
-                .iter()
-                .filter(|r| r.perturbed)
-                .map(|r| r.run.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let counted = e.evidence.iter().any(|r| !r.perturbed);
-            if let (Some(h), false) = (below, counted) {
-                let count = match check {
-                    Check::TableCount { count, .. } => *count,
-                    _ => 0,
-                };
-                review.push(ReviewItem {
-                    kind: "table-count-below".into(),
-                    subject: e.id.clone(),
-                    detail: format!(
-                        "highest observed index {h} of claimed count {count}; not a contradiction"
-                    ),
-                });
-            }
-            if !resolved.is_empty() && evaluable == 0 {
-                review.push(ReviewItem {
-                    kind: "not-evaluable".into(),
-                    subject: e.id.clone(),
-                    detail: format!(
-                        "not evaluable in any run: {}",
-                        e.not_evaluable
-                            .iter()
-                            .map(|n| format!("{}: {}", n.run, n.reason))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ),
-                });
-            } else if evaluable > 0 && e.evidence.is_empty() && below.is_none() {
-                review.push(ReviewItem {
-                    kind: "no-observation".into(),
-                    subject: e.id.clone(),
-                    detail: format!("{} check: no run observed it", check.kind()),
-                });
-            }
-            if !e.perturbed_runs.is_empty() && !counted {
-                review.push(ReviewItem {
-                    kind: "perturbed-only".into(),
-                    subject: e.id.clone(),
-                    detail: format!(
-                        "observed only in runs poked on a variable it depends on: {}",
-                        e.perturbed_runs.join(", ")
-                    ),
-                });
-            }
-        } else {
-            e.status = e.base;
+        match &p.check {
+            Some((check, depends_on)) => evaluator.evaluate(&mut e, check, depends_on, &mut review),
+            None => e.status = e.base,
         }
-        if e.confidence.as_deref() == Some("confirmed")
-            && !matches!(e.status, Status::Verified | Status::Contradicted)
-        {
-            review.push(ReviewItem {
-                kind: "confirmed-no-observation".into(),
-                subject: e.id.clone(),
-                detail: "confirmed in the facts, no resolving observation".into(),
-            });
-        }
-        if !e.unresolved_about.is_empty() {
-            review.push(ReviewItem {
-                kind: "unanchored".into(),
-                subject: e.id.clone(),
-                detail: format!("about does not resolve: {}", e.unresolved_about.join(", ")),
-            });
-        }
+        review_claim(&e, &mut review);
         claims.push(e);
     }
     claims.sort_by(|a, b| a.id.cmp(&b.id));

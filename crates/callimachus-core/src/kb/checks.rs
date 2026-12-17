@@ -328,6 +328,14 @@ impl Check {
         })
     }
 
+    /// `table_count` only: the number of entries the check claims.
+    pub fn claimed_count(&self) -> Option<u64> {
+        match self {
+            Check::TableCount { count, .. } => Some(*count),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Check::Executes { .. } => "executes",
@@ -441,6 +449,19 @@ impl Acc {
                 a.instances += 1;
             }
         }
+    }
+
+    /// The observations of one run: a contradiction wins over support.
+    fn verdict(
+        against: Option<Acc>,
+        support: Option<Acc>,
+        file: &'static str,
+        unit: &str,
+    ) -> Vec<Observation> {
+        Acc::finish(against, Effect::Contradicts, file, unit)
+            .or_else(|| Acc::finish(support, Effect::Supports, file, unit))
+            .into_iter()
+            .collect()
     }
 
     fn finish(
@@ -566,16 +587,10 @@ impl Check {
                 _ => {}
             }
         }
-        let mut observations = Vec::new();
-        if let Some(o) = Acc::finish(against, Effect::Contradicts, "coverage.jsonl", "rows") {
-            observations.push(o);
-        } else if let Some(o) = Acc::finish(support, Effect::Supports, "coverage.jsonl", "rows") {
-            // `executes_only_when` is supported only when no execution was
-            // outside the condition.
-            observations.push(o);
-        }
+        // `executes_only_when` is supported only when no execution was
+        // outside the condition.
         Ok(Outcome {
-            observations,
+            observations: Acc::verdict(against, support, "coverage.jsonl", "rows"),
             below: None,
         })
     }
@@ -692,14 +707,8 @@ fn eval_within(
             Acc::add(&mut against, seg.first, seg.last, &states, detail);
         }
     }
-    let mut observations = Vec::new();
-    if let Some(o) = Acc::finish(against, Effect::Contradicts, "timeline.jsonl", "segments") {
-        observations.push(o);
-    } else if let Some(o) = Acc::finish(support, Effect::Supports, "timeline.jsonl", "segments") {
-        observations.push(o);
-    }
     Ok(Outcome {
-        observations,
+        observations: Acc::verdict(against, support, "timeline.jsonl", "segments"),
         below: None,
     })
 }
