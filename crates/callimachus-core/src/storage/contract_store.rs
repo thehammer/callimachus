@@ -32,8 +32,8 @@ pub fn upsert(db: &Database, c: &EntityContract) -> Result<()> {
           is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
           is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
           panic_call_count, debt_markers, assumptions, risks,
-          intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,COALESCE(?22, 'concrete'),COALESCE(?23, ''))
+          intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,COALESCE(?22, 'concrete'),COALESCE(?23, ''),?24)
          ON CONFLICT(entity_id, model) DO UPDATE SET
              is_public         = excluded.is_public,
              is_must_use       = excluded.is_must_use,
@@ -53,6 +53,7 @@ pub fn upsert(db: &Database, c: &EntityContract) -> Result<()> {
              caller_notes      = excluded.caller_notes,
              model_tier        = excluded.model_tier,
              generated_at      = excluded.generated_at,
+             grounding_hash    = excluded.grounding_hash,
              derived_at_kind   = CASE WHEN excluded.derived_at_sha != '' THEN excluded.derived_at_kind ELSE entity_contracts.derived_at_kind END,
              derived_at_sha    = CASE WHEN excluded.derived_at_sha != '' THEN excluded.derived_at_sha  ELSE entity_contracts.derived_at_sha  END",
         params![
@@ -79,6 +80,7 @@ pub fn upsert(db: &Database, c: &EntityContract) -> Result<()> {
             c.generated_at,
             prov_kind,
             prov_sha,
+            c.grounding_hash,
         ],
     )?;
     Ok(())
@@ -92,7 +94,7 @@ pub fn get_best(db: &Database, corpus_id: &str, entity_id: &str) -> Result<Optio
                 is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                 is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                 panic_call_count, debt_markers, assumptions, risks,
-                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_contracts
          WHERE corpus_id = ?1 AND entity_id = ?2
          ORDER BY CASE model_tier
@@ -123,7 +125,7 @@ pub fn get_for_model(
                 is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                 is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                 panic_call_count, debt_markers, assumptions, risks,
-                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_contracts
          WHERE corpus_id = ?1 AND entity_id = ?2 AND model = ?3",
     )?;
@@ -141,7 +143,7 @@ pub fn list(db: &Database, corpus_id: &str) -> Result<Vec<EntityContract>> {
                 is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                 is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                 panic_call_count, debt_markers, assumptions, risks,
-                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_contracts WHERE corpus_id = ?1 ORDER BY entity_id ASC",
     )?;
     let rows = stmt.query_map(params![corpus_id], row_to_contract)?;
@@ -157,7 +159,7 @@ pub fn list_best_per_entity(db: &Database, corpus_id: &str) -> Result<Vec<Entity
                 is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                 is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                 panic_call_count, debt_markers, assumptions, risks,
-                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_contracts c1
          WHERE corpus_id = ?1
            AND generated_at = (
@@ -196,7 +198,7 @@ pub fn list_with_inconsistencies(db: &Database, corpus_id: &str) -> Result<Vec<E
                 is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                 is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                 panic_call_count, debt_markers, assumptions, risks,
-                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+                intent_gap, caller_notes, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_contracts c1
          WHERE corpus_id = ?1
            AND (is_incomplete = 1
@@ -236,7 +238,7 @@ fn row_to_contract(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntityContract> 
     //   is_diverging(8), has_panic_risk(9), has_unsafe(10), is_incomplete(11),
     //   panic_call_count(12), debt_markers(13), assumptions(14), risks(15),
     //   intent_gap(16), caller_notes(17), model(18), model_tier(19),
-    //   generated_at(20), derived_at_kind(21), derived_at_sha(22)
+    //   generated_at(20), derived_at_kind(21), derived_at_sha(22), grounding_hash(23)
     let debt_str: String = row.get(13)?;
     let assumptions_str: String = row.get(14)?;
     let risks_str: String = row.get(15)?;
@@ -275,5 +277,6 @@ fn row_to_contract(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntityContract> 
         model_tier: row.get(19)?,
         generated_at: row.get(20)?,
         provenance,
+        grounding_hash: row.get(23)?,
     })
 }

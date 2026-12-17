@@ -15,8 +15,12 @@ use crate::{
 };
 
 use super::{
-    change_manifest::file_path_from_uri, file_shape, grounding::GroundingContext, layer2_cache,
-    pipeline::IndexOptions, quota::QuotaGate,
+    change_manifest::file_path_from_uri,
+    file_shape,
+    grounding::{GroundingContext, GroundingMode},
+    layer2_cache,
+    pipeline::IndexOptions,
+    quota::QuotaGate,
 };
 
 const MAX_RETRIES: u32 = 8;
@@ -34,6 +38,8 @@ enum ContractOutcome {
     /// Contract extracted from LLM.
     Extracted {
         tier: ModelTier,
+        /// An artifact existed but was made with a different grounding.
+        restaled: bool,
         contract: Box<EntityContract>,
         verified_by_edges: Vec<EdgeSpec>,
         discards_result_edges: Vec<EdgeSpec>,
@@ -88,6 +94,13 @@ pub async fn run(
         .resolved(&corpus.id, db.as_ref())?;
     let all_entities = db.entity_list(&corpus.id)?;
     let file_shapes = file_shape::file_shapes_by_uri(&all_entities);
+    let grounding = GroundingContext::load(
+        Arc::clone(&db),
+        corpus,
+        Arc::clone(&adapter),
+        opts.grounding,
+    )?;
+    let grounded = grounding.mode != GroundingMode::None;
     let candidates: Vec<Entity> = all_entities
         .into_iter()
         .filter(|e| CONTRACT_KINDS.contains(&e.kind.as_str()))
@@ -95,15 +108,20 @@ pub async fn run(
         .filter(|e| {
             // Dirty files, plus any entity with no output yet (e.g. left over
             // from a run that stopped on quota), regardless of dirty state.
-            opts.change_manifest
-                .as_ref()
-                .map(|m| {
-                    e.first_location
-                        .as_ref()
-                        .map(|loc| m.is_dirty(file_path_from_uri(&loc.uri())))
-                        .unwrap_or(true)
-                })
-                .unwrap_or(true)
+            // With grounding on, every entity stays: a changed fact makes an
+            // entity stale without touching its file, and `process_entity`
+            // skips the ones whose grounding is unchanged.
+            grounded
+                || opts
+                    .change_manifest
+                    .as_ref()
+                    .map(|m| {
+                        e.first_location
+                            .as_ref()
+                            .map(|loc| m.is_dirty(file_path_from_uri(&loc.uri())))
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(true)
                 || db.contract_get(&corpus.id, &e.id).ok().flatten().is_none()
         })
         .collect();
@@ -116,12 +134,6 @@ pub async fn run(
         .as_ref()
         .map(|m| m.current_version.clone());
 
-    let grounding = GroundingContext::load(
-        Arc::clone(&db),
-        corpus,
-        Arc::clone(&adapter),
-        opts.grounding,
-    )?;
     let ctx = Arc::new(PassContext {
         grounding,
         db: Arc::clone(&db),
@@ -167,10 +179,14 @@ pub async fn run(
             }
             ContractOutcome::Extracted {
                 tier,
+                restaled,
                 contract,
                 verified_by_edges,
                 discards_result_edges,
             } => {
+                if restaled {
+                    stats.restaled += 1;
+                }
                 if opts.estimate {
                     stats.processed += 1;
                     continue;
@@ -263,6 +279,12 @@ pub async fn run(
         limiter.reset();
     }
 
+    if stats.restaled > 0 {
+        tracing::info!(
+            "[contract] re-derived {} entities whose grounding changed",
+            stats.restaled
+        );
+    }
     tracing::info!("{}", ctx.grounding.log_line("contract"));
     tracing::info!(
         "[contract] tier distribution: haiku={} sonnet={} opus={}",
@@ -355,14 +377,27 @@ async fn process_entity(ctx: &PassContext, entity: &Entity) -> ContractOutcome {
         routing.panic_call_count,
     );
 
-    // Idempotency: skip if this exact model already produced an artifact.
+    // Idempotency: skip if this exact model already produced an artifact with
+    // the entity's current grounding. An artifact made with another grounding
+    // is stale: re-derive it.
     let model_name = llm.name();
+    let grounding = match ctx.grounding.build_for(entity, &content) {
+        Ok(g) => g,
+        Err(e) => {
+            return ContractOutcome::Failed {
+                entity_id: entity.id.clone(),
+                message: format!("grounding: {e}"),
+            };
+        }
+    };
+    let mut restaled = false;
     if !full
-        && db
-            .contract_get_for_model(corpus_id, &entity.id, model_name)
-            .is_ok_and(|r| r.is_some())
+        && let Ok(Some(existing)) = db.contract_get_for_model(corpus_id, &entity.id, model_name)
     {
-        return ContractOutcome::Skip;
+        if grounding.matches_artifact(existing.grounding_hash.as_deref()) {
+            return ContractOutcome::Skip;
+        }
+        restaled = true;
     }
 
     let summary_opt = db
@@ -393,16 +428,11 @@ async fn process_entity(ctx: &PassContext, entity: &Entity) -> ContractOutcome {
         .and_then(|loc| ctx.file_shapes.get(&loc.uri()))
         .cloned()
         .unwrap_or_default();
-    let grounding = ctx.grounding.build_for(entity, &content);
     let cache_key = Layer2CacheKey {
         artifact_kind: "contract".to_string(),
         entity_id: Some(entity.id.clone()),
         // Ungrounded entities keep the key they always had.
-        content_hash: if grounding.is_empty() {
-            String::new()
-        } else {
-            grounding.hash.clone()
-        },
+        content_hash: grounding.artifact_hash().to_string(),
         file_shape_hash,
         model: model_name.to_string(),
         stable_sampling: ctx.stable_sampling,
@@ -427,8 +457,13 @@ async fn process_entity(ctx: &PassContext, entity: &Entity) -> ContractOutcome {
                     Ok(Some(fresh)) => {
                         let sha = ctx.current_version.as_deref().unwrap_or("");
                         if !ctx.estimate
-                            && let Err(e) =
-                                layer2_cache::cache_put(db.as_ref(), &cache_key, &fresh, sha)
+                            && let Err(e) = layer2_cache::cache_put_grounded(
+                                db.as_ref(),
+                                &cache_key,
+                                &fresh,
+                                sha,
+                                grounding.block_opt(),
+                            )
                         {
                             tracing::warn!("contract cache_put failed for {}: {e}", entity.id);
                         }
@@ -468,6 +503,7 @@ async fn process_entity(ctx: &PassContext, entity: &Entity) -> ContractOutcome {
                 model_tier: tier_str,
                 generated_at: now,
                 provenance: ctx.current_version.as_deref().map(Provenance::concrete),
+                grounding_hash: Some(grounding.artifact_hash().to_string()),
             };
 
             let verified_by_edges = extracted
@@ -492,6 +528,7 @@ async fn process_entity(ctx: &PassContext, entity: &Entity) -> ContractOutcome {
 
             ContractOutcome::Extracted {
                 tier,
+                restaled,
                 contract: Box::new(contract),
                 verified_by_edges,
                 discards_result_edges,

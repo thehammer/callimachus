@@ -70,6 +70,7 @@ pub fn get_for_entity(
             "SELECT id, corpus_id, from_entity_id, to_entity_id, kind, location_uri, confidence,
                     derived_at_kind, derived_at_sha, occurrence_count, origin_scope
              FROM edges WHERE ({from_clause} OR {to_clause}) AND kind = ?3
+             ORDER BY kind, from_entity_id, to_entity_id, COALESCE(location_uri, ''), id
              LIMIT ?2"
         );
         let mut stmt = db.conn().prepare(&sql)?;
@@ -81,6 +82,7 @@ pub fn get_for_entity(
             "SELECT id, corpus_id, from_entity_id, to_entity_id, kind, location_uri, confidence,
                     derived_at_kind, derived_at_sha, occurrence_count, origin_scope
              FROM edges WHERE ({from_clause} OR {to_clause})
+             ORDER BY kind, from_entity_id, to_entity_id, COALESCE(location_uri, ''), id
              LIMIT ?2"
         );
         let mut stmt = db.conn().prepare(&sql)?;

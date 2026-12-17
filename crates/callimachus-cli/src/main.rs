@@ -51,6 +51,25 @@ enum Command {
     /// Evidence-backed knowledge base: runs, coverage build, report (see docs/knowledge-base.md).
     #[command(subcommand)]
     Kb(commands::kb::KbCommand),
+    /// List the entities whose grounding changed since their artifacts were made
+    /// (what the next `calli index` would re-derive). No LLM calls.
+    Stale {
+        corpus_id: String,
+        /// Passes to check: summarize, purpose, contract (comma-separated).
+        /// Default: all three.
+        #[arg(long, value_delimiter = ',')]
+        pass: Vec<String>,
+        /// Restrict to a subset of entities (repeatable; clauses OR); same
+        /// clauses as `calli index --entities`.
+        #[arg(long = "entities")]
+        entities: Vec<String>,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+        /// Show the previous and current grounding block of one stale entity.
+        #[arg(long)]
+        why: Option<String>,
+    },
 
     /// Manage collections (add, list, status, add-member, remove-member, remove).
     Collection {
@@ -542,6 +561,17 @@ async fn main() -> Result<()> {
         Command::Kb(sub) => {
             let db = open_db(&db_path)?;
             commands::kb::run(sub, db)
+        }
+
+        Command::Stale {
+            corpus_id,
+            pass,
+            entities,
+            json,
+            why,
+        } => {
+            let db = open_db(&db_path)?;
+            commands::stale::run(&corpus_id, &pass, &entities, json, why.as_deref(), db)
         }
 
         Command::Collection { sub } => {

@@ -305,7 +305,7 @@ fn ground(
     mode: GroundingMode,
 ) -> callimachus_core::indexing::grounding::Grounding {
     let (adapter, _log) = Grounded::new();
-    build(&ctx_for(db, adapter, Some(mode)), entity, content, mode)
+    build(&ctx_for(db, adapter, Some(mode)), entity, content, mode).unwrap()
 }
 
 async fn run_passes(
