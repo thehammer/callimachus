@@ -29,13 +29,14 @@ pub fn upsert(db: &Database, summary: &Summary) -> Result<()> {
     conn.execute(
         "INSERT INTO summaries
          (id, corpus_id, target_kind, target_id, depth, text, model, model_tier, generated_at,
-          derived_at_kind, derived_at_sha)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'concrete'), COALESCE(?11, ''))
+          derived_at_kind, derived_at_sha, grounding_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'concrete'), COALESCE(?11, ''), ?12)
          ON CONFLICT(corpus_id, target_kind, target_id, model) DO UPDATE SET
              text             = excluded.text,
              model_tier       = excluded.model_tier,
              generated_at     = excluded.generated_at,
              depth            = excluded.depth,
+             grounding_hash   = excluded.grounding_hash,
              derived_at_kind  = CASE WHEN excluded.derived_at_sha != '' THEN excluded.derived_at_kind ELSE summaries.derived_at_kind END,
              derived_at_sha   = CASE WHEN excluded.derived_at_sha != '' THEN excluded.derived_at_sha  ELSE summaries.derived_at_sha  END",
         params![
@@ -50,6 +51,7 @@ pub fn upsert(db: &Database, summary: &Summary) -> Result<()> {
             summary.generated_at,
             prov_kind,
             prov_sha,
+            summary.grounding_hash,
         ],
     )?;
     Ok(())
@@ -65,7 +67,7 @@ pub fn get_best(
 ) -> Result<Option<Summary>> {
     let mut stmt = db.conn().prepare(
         "SELECT id, corpus_id, target_kind, target_id, depth, text, model, model_tier, generated_at,
-                derived_at_kind, derived_at_sha
+                derived_at_kind, derived_at_sha, grounding_hash
          FROM summaries
          WHERE corpus_id = ?1 AND target_kind = ?2 AND target_id = ?3
          ORDER BY CASE model_tier
@@ -97,7 +99,7 @@ pub fn get_for_model(
 ) -> Result<Option<Summary>> {
     let mut stmt = db.conn().prepare(
         "SELECT id, corpus_id, target_kind, target_id, depth, text, model, model_tier, generated_at,
-                derived_at_kind, derived_at_sha
+                derived_at_kind, derived_at_sha, grounding_hash
          FROM summaries
          WHERE corpus_id = ?1 AND target_kind = ?2 AND target_id = ?3 AND model = ?4",
     )?;
@@ -114,7 +116,7 @@ pub fn get_for_model(
 pub fn list(db: &Database, corpus_id: &str) -> Result<Vec<Summary>> {
     let mut stmt = db.conn().prepare(
         "SELECT id, corpus_id, target_kind, target_id, depth, text, model, model_tier, generated_at,
-                derived_at_kind, derived_at_sha
+                derived_at_kind, derived_at_sha, grounding_hash
          FROM summaries WHERE corpus_id = ?1 ORDER BY generated_at ASC",
     )?;
     let rows = stmt.query_map(params![corpus_id], row_to_summary)?;
@@ -135,7 +137,7 @@ pub fn delete_for_target(db: &Database, corpus_id: &str, target_id: &str) -> Res
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
     // Column order: id(0), corpus_id(1), target_kind(2), target_id(3), depth(4),
     //               text(5), model(6), model_tier(7), generated_at(8),
-    //               derived_at_kind(9), derived_at_sha(10)
+    //               derived_at_kind(9), derived_at_sha(10), grounding_hash(11)
     let target_kind_str: String = row.get(2)?;
     let target_kind =
         SummaryTargetKind::from_str(&target_kind_str).unwrap_or(SummaryTargetKind::Chunk);
@@ -156,5 +158,6 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
         model_tier: row.get(7)?,
         generated_at: row.get(8)?,
         provenance,
+        grounding_hash: row.get(11)?,
     })
 }

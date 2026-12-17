@@ -190,10 +190,10 @@ pub(crate) fn snapshot_if_version_changed_purpose(
             let rows = conn.execute(
                 "INSERT OR IGNORE INTO entity_purposes_history
                    (entity_id, corpus_id, purpose, model, model_tier, generated_at,
-                    derived_at_kind, derived_at_sha,
+                    derived_at_kind, derived_at_sha, grounding_hash,
                     superseded_at_sha, superseded_at)
                  SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at,
-                        derived_at_kind, derived_at_sha,
+                        derived_at_kind, derived_at_sha, grounding_hash,
                         ?4, ?5
                  FROM entity_purposes
                  WHERE entity_id = ?1 AND corpus_id = ?2 AND model = ?3",
@@ -243,14 +243,14 @@ pub(crate) fn snapshot_if_version_changed_contract(
                     is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                     panic_call_count, debt_markers, assumptions, risks,
                     intent_gap, caller_notes, model, model_tier, generated_at,
-                    derived_at_kind, derived_at_sha,
+                    derived_at_kind, derived_at_sha, grounding_hash,
                     superseded_at_sha, superseded_at)
                  SELECT entity_id, corpus_id,
                         is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                         is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                         panic_call_count, debt_markers, assumptions, risks,
                         intent_gap, caller_notes, model, model_tier, generated_at,
-                        derived_at_kind, derived_at_sha,
+                        derived_at_kind, derived_at_sha, grounding_hash,
                         ?4, ?5
                  FROM entity_contracts
                  WHERE entity_id = ?1 AND corpus_id = ?2 AND model = ?3",
@@ -346,11 +346,11 @@ pub(crate) fn snapshot_if_version_changed_summary(
                 "INSERT OR IGNORE INTO summaries_history
                    (id, corpus_id, target_kind, target_id, depth, text,
                     model, model_tier, generated_at,
-                    derived_at_kind, derived_at_sha,
+                    derived_at_kind, derived_at_sha, grounding_hash,
                     superseded_at_sha, superseded_at)
                  SELECT id, corpus_id, target_kind, target_id, depth, text,
                         model, model_tier, generated_at,
-                        derived_at_kind, derived_at_sha,
+                        derived_at_kind, derived_at_sha, grounding_hash,
                         ?5, ?6
                  FROM summaries
                  WHERE corpus_id = ?1 AND target_kind = ?2 AND target_id = ?3 AND model = ?4",
@@ -491,10 +491,10 @@ pub(crate) fn archive_purposes_for_entity(
     let rows = conn.execute(
         "INSERT OR IGNORE INTO entity_purposes_history
            (entity_id, corpus_id, purpose, model, model_tier, generated_at,
-            derived_at_kind, derived_at_sha,
+            derived_at_kind, derived_at_sha, grounding_hash,
             superseded_at_sha, superseded_at)
          SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at,
-                derived_at_kind, derived_at_sha,
+                derived_at_kind, derived_at_sha, grounding_hash,
                 ?2, ?3
          FROM entity_purposes
          WHERE entity_id = ?1",
@@ -518,14 +518,14 @@ pub(crate) fn archive_contracts_for_entity(
             is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
             panic_call_count, debt_markers, assumptions, risks,
             intent_gap, caller_notes, model, model_tier, generated_at,
-            derived_at_kind, derived_at_sha,
+            derived_at_kind, derived_at_sha, grounding_hash,
             superseded_at_sha, superseded_at)
          SELECT entity_id, corpus_id,
                 is_public, is_must_use, is_deprecated, is_fallible, is_nullable,
                 is_mutating, is_diverging, has_panic_risk, has_unsafe, is_incomplete,
                 panic_call_count, debt_markers, assumptions, risks,
                 intent_gap, caller_notes, model, model_tier, generated_at,
-                derived_at_kind, derived_at_sha,
+                derived_at_kind, derived_at_sha, grounding_hash,
                 ?2, ?3
          FROM entity_contracts
          WHERE entity_id = ?1",
@@ -570,11 +570,11 @@ pub(crate) fn archive_summaries_for_target(
         "INSERT OR IGNORE INTO summaries_history
            (id, corpus_id, target_kind, target_id, depth, text,
             model, model_tier, generated_at,
-            derived_at_kind, derived_at_sha,
+            derived_at_kind, derived_at_sha, grounding_hash,
             superseded_at_sha, superseded_at)
          SELECT id, corpus_id, target_kind, target_id, depth, text,
                 model, model_tier, generated_at,
-                derived_at_kind, derived_at_sha,
+                derived_at_kind, derived_at_sha, grounding_hash,
                 ?3, ?4
          FROM summaries
          WHERE corpus_id = ?1 AND target_id = ?2",

@@ -16,4 +16,9 @@ pub struct EntityPurpose {
     /// pre-date migration 013.
     #[serde(default)]
     pub provenance: Option<Provenance>,
+    /// Hash of the grounding this artifact was derived with (see
+    /// `indexing::grounding`); `""` for an empty grounding. `None` for rows that
+    /// pre-date migration 020, which count as an empty grounding.
+    #[serde(default)]
+    pub grounding_hash: Option<String>,
 }

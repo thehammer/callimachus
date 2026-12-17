@@ -15,6 +15,9 @@ pub mod pinakes;
 pub mod reindex;
 pub mod run_control;
 pub mod serve;
+pub mod stale;
+#[cfg(test)]
+mod stale_tests;
 pub mod status;
 pub mod upgrade;
 pub mod watch;

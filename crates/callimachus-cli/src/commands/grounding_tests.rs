@@ -3,7 +3,7 @@
 //! core tests.
 
 #[path = "../../../callimachus-core/tests/common/grounding_fixture.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 use callimachus_core::indexing::{IndexOptions, grounding::GroundingMode};
 use fixture::*;

@@ -25,12 +25,13 @@ pub fn upsert(db: &Database, p: &EntityPurpose) -> Result<()> {
 
     conn.execute(
         "INSERT INTO entity_purposes
-         (entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, 'concrete'), COALESCE(?8, ''))
+         (entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, 'concrete'), COALESCE(?8, ''), ?9)
          ON CONFLICT(entity_id, model) DO UPDATE SET
              purpose          = excluded.purpose,
              model_tier       = excluded.model_tier,
              generated_at     = excluded.generated_at,
+             grounding_hash   = excluded.grounding_hash,
              derived_at_kind  = CASE WHEN excluded.derived_at_sha != '' THEN excluded.derived_at_kind ELSE entity_purposes.derived_at_kind END,
              derived_at_sha   = CASE WHEN excluded.derived_at_sha != '' THEN excluded.derived_at_sha  ELSE entity_purposes.derived_at_sha  END",
         params![
@@ -42,6 +43,7 @@ pub fn upsert(db: &Database, p: &EntityPurpose) -> Result<()> {
             p.generated_at,
             prov_kind,
             prov_sha,
+            p.grounding_hash,
         ],
     )?;
     Ok(())
@@ -52,7 +54,7 @@ pub fn upsert(db: &Database, p: &EntityPurpose) -> Result<()> {
 /// `generated_at DESC`.
 pub fn get_best(db: &Database, corpus_id: &str, entity_id: &str) -> Result<Option<EntityPurpose>> {
     let mut stmt = db.conn().prepare(
-        "SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+        "SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_purposes
          WHERE corpus_id = ?1 AND entity_id = ?2
          ORDER BY CASE model_tier
@@ -79,7 +81,7 @@ pub fn get_for_model(
     model: &str,
 ) -> Result<Option<EntityPurpose>> {
     let mut stmt = db.conn().prepare(
-        "SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+        "SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_purposes
          WHERE corpus_id = ?1 AND entity_id = ?2 AND model = ?3",
     )?;
@@ -92,7 +94,7 @@ pub fn get_for_model(
 
 pub fn list(db: &Database, corpus_id: &str) -> Result<Vec<EntityPurpose>> {
     let mut stmt = db.conn().prepare(
-        "SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha
+        "SELECT entity_id, corpus_id, purpose, model, model_tier, generated_at, derived_at_kind, derived_at_sha, grounding_hash
          FROM entity_purposes WHERE corpus_id = ?1 ORDER BY entity_id ASC",
     )?;
     let rows = stmt.query_map(params![corpus_id], row_to_purpose)?;
@@ -110,7 +112,7 @@ pub fn delete_for_entity(db: &Database, entity_id: &str) -> Result<()> {
 
 fn row_to_purpose(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntityPurpose> {
     // Column order: entity_id(0), corpus_id(1), purpose(2), model(3), model_tier(4),
-    //               generated_at(5), derived_at_kind(6), derived_at_sha(7)
+    //               generated_at(5), derived_at_kind(6), derived_at_sha(7), grounding_hash(8)
     let prov_kind: Option<String> = row.get(6)?;
     let prov_sha: Option<String> = row.get(7)?;
     let provenance = match (prov_kind.as_deref(), prov_sha.as_deref()) {
@@ -125,5 +127,6 @@ fn row_to_purpose(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntityPurpose> {
         model_tier: row.get(4)?,
         generated_at: row.get(5)?,
         provenance,
+        grounding_hash: row.get(8)?,
     })
 }

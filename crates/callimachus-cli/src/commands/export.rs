@@ -349,6 +349,7 @@ mod tests {
             model_tier: "unknown".to_string(),
             generated_at: chrono::Utc::now().to_rfc3339(),
             provenance: None,
+            grounding_hash: None,
         };
         db.summary_upsert(&s).unwrap();
     }

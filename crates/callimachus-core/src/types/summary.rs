@@ -53,6 +53,11 @@ pub struct Summary {
     /// pre-date migration 013.
     #[serde(default)]
     pub provenance: Option<Provenance>,
+    /// Hash of the grounding this artifact was derived with (see
+    /// `indexing::grounding`); `""` for an empty grounding. `None` for rows that
+    /// pre-date migration 020, which count as an empty grounding.
+    #[serde(default)]
+    pub grounding_hash: Option<String>,
 }
 
 impl Default for Summary {
@@ -68,6 +73,7 @@ impl Default for Summary {
             model_tier: String::new(),
             generated_at: String::new(),
             provenance: None,
+            grounding_hash: None,
         }
     }
 }

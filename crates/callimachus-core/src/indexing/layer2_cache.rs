@@ -51,7 +51,34 @@ pub fn cache_put<T: Serialize>(
     value: &T,
     first_seen_at_sha: &str,
 ) -> anyhow::Result<()> {
-    let payload = serde_json::to_string(value)?;
-    db.layer2_cache_put(key, &payload, first_seen_at_sha)?;
+    cache_put_grounded(db, key, value, first_seen_at_sha, None)
+}
+
+/// [`cache_put`] that also records the grounding block the value was derived
+/// with, so `calli stale --why` can show what changed. The payload must
+/// serialize to a JSON object; the block rides along as a `grounding_block`
+/// key that readers of the value ignore. `None` stores the plain payload.
+pub fn cache_put_grounded<T: Serialize>(
+    db: &dyn StorageBackend,
+    key: &Layer2CacheKey,
+    value: &T,
+    first_seen_at_sha: &str,
+    grounding_block: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut payload = serde_json::to_value(value)?;
+    if let (Some(block), Some(object)) = (grounding_block, payload.as_object_mut()) {
+        object.insert("grounding_block".into(), block.into());
+    }
+    db.layer2_cache_put(key, &payload.to_string(), first_seen_at_sha)?;
     Ok(())
+}
+
+/// The grounding block recorded with the entry under `key`, if any.
+pub fn cached_grounding_block(db: &dyn StorageBackend, key: &Layer2CacheKey) -> Option<String> {
+    let cached = db.layer2_cache_get(key).ok().flatten()?;
+    let payload: serde_json::Value = serde_json::from_str(&cached.payload).ok()?;
+    payload
+        .get("grounding_block")
+        .and_then(|b| b.as_str())
+        .map(str::to_string)
 }
