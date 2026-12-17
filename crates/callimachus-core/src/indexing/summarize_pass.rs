@@ -106,7 +106,7 @@ pub async fn run(
             // Function chunks are grounded through the entity they define; file
             // and corpus levels stay ungrounded.
             let grounding = if level_kind == "function" {
-                function_grounding(db.as_ref(), &grounding_ctx, chunk)
+                function_grounding(db.as_ref(), &grounding_ctx, chunk)?
             } else {
                 None
             };
@@ -577,13 +577,15 @@ fn function_grounding(
     db: &dyn StorageBackend,
     ctx: &GroundingContext,
     chunk: &crate::types::Chunk,
-) -> Option<Grounding> {
-    let entity = db
-        .entities_at_location(&chunk.corpus_id, &chunk.location.uri())
-        .ok()?
+) -> anyhow::Result<Option<Grounding>> {
+    let Some(entity) = db
+        .entities_at_location(&chunk.corpus_id, &chunk.location.uri())?
         .into_iter()
-        .find(|e| e.kind == "function")?;
-    Some(ctx.build_for(&entity, &chunk.content))
+        .find(|e| e.kind == "function")
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ctx.build_for(&entity, &chunk.content)?))
 }
 
 async fn summarize_with(

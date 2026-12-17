@@ -267,7 +267,7 @@ pub fn grounding_text(
         &crate::commands::index::default_registry(),
     )?;
     let ctx = GroundingContext::load(Arc::clone(&db), &corpus, adapter, requested)?;
-    let g = ctx.build_for(&entity, &content);
+    let g = ctx.build_for(&entity, &content)?;
     let mut out = format!(
         "{} [{}] grounding={}\n\n",
         entity.canonical_name,

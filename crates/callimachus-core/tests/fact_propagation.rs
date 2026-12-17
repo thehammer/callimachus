@@ -222,7 +222,10 @@ impl Lab {
             .unwrap()
             .unwrap();
         let (_, content) = self.chunk_of(function);
-        ctx.build_for(&entity, &content).artifact_hash().to_string()
+        ctx.build_for(&entity, &content)
+            .unwrap()
+            .artifact_hash()
+            .to_string()
     }
 
     /// Overwrite the hash recorded on an existing artifact.
@@ -861,4 +864,163 @@ async fn estimate_counts_the_same_entities_as_find_stale_and_changes_nothing() {
     let run = lab.run(StalePass::Purpose).await;
     assert_eq!(run.derived, strs(&[F1]));
     assert_eq!(run.calls, 1);
+}
+
+// ── 9. determinism: the hash does not depend on database read order ──────────
+
+/// Every edge of the world, as `(from, to, kind)`, in the order they were added.
+fn all_edges(lab: &Lab) -> Vec<(String, String, String)> {
+    let mut edges: Vec<_> = lab
+        .db
+        .edge_list(GAME)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.id, e.from_entity_id, e.to_entity_id, e.kind))
+        .collect();
+    edges.sort();
+    edges
+        .into_iter()
+        .map(|(_, from, to, kind)| (from, to, kind))
+        .collect()
+}
+
+async fn case_edge_order_does_not_change_the_hash(sp: StalePass) {
+    let lab = Lab::new();
+    // Give FUN_00004000 several reads of described variables, so edge order
+    // decides line order.
+    import_facts(
+        &lab.db,
+        GAME,
+        vec![
+            counter_fact("Frame counter"),
+            var_fact("var.timer", "Timer", "confirmed", "0xFF0020", "wram"),
+            constant_fact(),
+            layout_with_y("y"),
+        ],
+    );
+    for (i, to) in ["game:ram_ff0010", "game:dat_00ff0020"].iter().enumerate() {
+        add_edge(
+            lab.db.as_ref(),
+            &format!("extra{i}"),
+            &function_id(F4),
+            to,
+            "reads",
+        );
+    }
+    lab.run(sp).await;
+    let before: Vec<String> = ALL_FUNCTIONS.iter().map(|f| lab.current_hash(f)).collect();
+
+    // A reindex that rewrites the edges: delete them all, reinsert reversed
+    // under new ids.
+    let edges = all_edges(&lab);
+    for kind in ["reads", "writes", "calls"] {
+        lab.db
+            .edge_delete_by_scope(GAME, kind, "production")
+            .unwrap();
+    }
+    assert_eq!(lab.db.edge_count(GAME).unwrap(), 0);
+    for (i, (from, to, kind)) in edges.iter().rev().enumerate() {
+        add_edge(lab.db.as_ref(), &format!("re{i}"), from, to, kind);
+    }
+
+    let after: Vec<String> = ALL_FUNCTIONS.iter().map(|f| lab.current_hash(f)).collect();
+    assert_eq!(before, after);
+    assert!(lab.stale(&[sp]).is_empty());
+    let rerun = lab.run(sp).await;
+    assert_eq!(rerun.calls, 0);
+    assert!(rerun.derived.is_empty());
+}
+for_each_pass!(reinserting_edges_in_another_order_changes_nothing => case_edge_order_does_not_change_the_hash);
+
+// ── 10. a code edit with unchanged facts ─────────────────────────────────────
+
+/// Replace the source chunk of `function`, as a reindex of an edited file does.
+fn edit_source(lab: &Lab, function: &str, source: &str) {
+    let (chunk_id, _) = lab.chunk_of(function);
+    lab.db.chunk_delete_by_id(&chunk_id).unwrap();
+    add_function_with_source(lab.db.as_ref(), function, None, source);
+}
+
+async fn case_code_edit_stales_only_that_entity(sp: StalePass) {
+    let lab = Lab::new();
+    lab.run(sp).await;
+
+    // FUN_00003000 has verified context; edit its body, leave every fact alone.
+    let (_, source) = lab.chunk_of(F3);
+    edit_source(&lab, F3, &format!("{source}\n/* edited */\n"));
+
+    assert_eq!(lab.stale_names(sp), strs(&[F3]));
+    let run = lab.run(sp).await;
+    assert_eq!(run.derived, strs(&[F3]));
+    assert!(lab.stale(&[sp]).is_empty());
+    assert_eq!(lab.run(sp).await.calls, 0);
+}
+for_each_pass!(a_code_edit_with_unchanged_facts_rederives_that_entity_only => case_code_edit_stales_only_that_entity);
+
+// ── 11. read errors fail the build ───────────────────────────────────────────
+
+#[test]
+fn a_failing_edge_read_is_an_error_not_a_different_hash() {
+    const SRC: &str = "void FUN_00001000(void)\n{\n  return;\n}\n";
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("t.db");
+    let db = Arc::new(SqliteBackend::open(&path).unwrap());
+    add_corpus(db.as_ref(), GAME, corpus_config(None));
+    let entity = add_function_with_source(db.as_ref(), F1, Some(0x1000), SRC);
+    import_facts(&db, GAME, vec![constant_fact()]);
+    let toy: Arc<dyn SourceAdapter> = Toy::new();
+    let ctx = GroundingContext::load(
+        db.clone(),
+        &game_corpus(&db),
+        toy,
+        Some(GroundingMode::Facts),
+    )
+    .unwrap();
+    assert!(ctx.build_for(&entity, SRC).is_ok());
+
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("DROP TABLE edges").unwrap();
+    assert!(ctx.build_for(&entity, SRC).is_err());
+}
+
+// ── 12. cost of a rebuild where nothing changed ──────────────────────────────
+
+#[tokio::test]
+async fn a_no_op_rebuild_of_a_few_thousand_entities_makes_no_calls_and_is_fast() {
+    const N: usize = 3000;
+    let db = bare_game();
+    import_facts(&db, GAME, vec![counter_fact("Frame counter")]);
+    add_entity(db.as_ref(), GAME, "RAM_ff0010", "variable", Some(0xff0010));
+    for i in 0..N {
+        let name = format!("FUN_{:08x}", 0x10000 + i);
+        add_function_with_source(
+            db.as_ref(),
+            &name,
+            None,
+            &format!("void {name}(void)\n{{\n  return;\n}}\n"),
+        );
+        if i % 10 == 0 {
+            add_edge(
+                db.as_ref(),
+                &format!("e{i}"),
+                &format!("game:{}", name.to_lowercase()),
+                "game:ram_ff0010",
+                "writes",
+            );
+        }
+    }
+    let lab = Lab::with(db);
+    for pass in [Pass::Summarize, Pass::Purpose, Pass::Contract] {
+        let first = lab.run_with(pass.clone(), |_| {}).await;
+        assert!(first.calls >= N as u64);
+        let started = std::time::Instant::now();
+        let second = lab.run_with(pass.clone(), |_| {}).await;
+        let took = started.elapsed();
+        eprintln!("NOOP {pass} {took:?}");
+        assert_eq!(second.calls, 0, "{pass}");
+        assert!(second.derived.is_empty(), "{pass}");
+        // RK-1.12 allows five minutes for a real corpus; the synthetic one
+        // must stay far under it.
+        assert!(took.as_secs() < 30, "{pass}: no-op rebuild took {took:?}");
+    }
 }

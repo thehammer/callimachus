@@ -97,7 +97,8 @@ fn the_code_adapter_names_register_fields_in_the_annotated_source() {
         &function_entity(&db),
         FUNC_SOURCE,
         GroundingMode::Full,
-    );
+    )
+    .unwrap();
 
     let annotated = g.annotated_content.expect("annotated source in full mode");
     assert!(

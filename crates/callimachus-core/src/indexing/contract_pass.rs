@@ -381,7 +381,15 @@ async fn process_entity(ctx: &PassContext, entity: &Entity) -> ContractOutcome {
     // the entity's current grounding. An artifact made with another grounding
     // is stale: re-derive it.
     let model_name = llm.name();
-    let grounding = ctx.grounding.build_for(entity, &content);
+    let grounding = match ctx.grounding.build_for(entity, &content) {
+        Ok(g) => g,
+        Err(e) => {
+            return ContractOutcome::Failed {
+                entity_id: entity.id.clone(),
+                message: format!("grounding: {e}"),
+            };
+        }
+    };
     let mut restaled = false;
     if !full
         && let Ok(Some(existing)) = db.contract_get_for_model(corpus_id, &entity.id, model_name)

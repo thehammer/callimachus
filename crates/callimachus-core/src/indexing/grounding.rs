@@ -77,7 +77,9 @@ pub struct Grounding {
     pub block: String,
     /// Source with fields named, only when it differs from the original.
     pub annotated_content: Option<String>,
-    /// sha256 of `block` + `annotated_content` + the mode name.
+    /// sha256 of `block` + `annotated_content` + the mode name, plus a digest of
+    /// the entity's own source when the grounding is not empty (so an edit to a
+    /// grounded entity's code stales it, and only it).
     pub hash: String,
 }
 
@@ -297,15 +299,15 @@ impl GroundingContext {
     }
 
     /// Ground one entity in this context's mode and count it for [`log_line`](Self::log_line).
-    pub fn build_for(&self, entity: &Entity, content: &str) -> Grounding {
-        let g = build(self, entity, content, self.mode);
+    pub fn build_for(&self, entity: &Entity, content: &str) -> Result<Grounding> {
+        let g = build(self, entity, content, self.mode)?;
         if !g.block.is_empty() {
             self.with_context.fetch_add(1, Ordering::Relaxed);
             // Fact lines only: the header and an omitted line are not facts.
             let n = g.block.lines().filter(|l| l.starts_with("- ")).count();
             self.lines.fetch_add(n as u64, Ordering::Relaxed);
         }
-        g
+        Ok(g)
     }
 
     /// `[purpose] grounding=full entities_with_context=N avg_lines=M`
@@ -326,12 +328,12 @@ pub fn build(
     entity: &Entity,
     content: &str,
     mode: GroundingMode,
-) -> Grounding {
+) -> Result<Grounding> {
     let (block, annotated_content) = match mode {
         GroundingMode::None => (String::new(), None),
-        GroundingMode::Facts => (render(&collect_lines(ctx, entity, content)), None),
+        GroundingMode::Facts => (render(&collect_lines(ctx, entity, content)?), None),
         GroundingMode::Full => (
-            render(&collect_lines(ctx, entity, content)),
+            render(&collect_lines(ctx, entity, content)?),
             annotate(ctx, entity, content),
         ),
     };
@@ -339,11 +341,19 @@ pub fn build(
     hasher.update(block.as_bytes());
     hasher.update(annotated_content.as_deref().unwrap_or("").as_bytes());
     hasher.update(mode.name().as_bytes());
-    Grounding {
+    // Purpose and contract artifacts are skipped by grounding hash alone, so a
+    // code edit with unchanged facts would not re-derive them. Fold the entity's
+    // own source in, but only when something is grounded: an ungrounded entity
+    // keeps the empty hash (and the keys and artifacts it always had).
+    if !block.is_empty() || annotated_content.is_some() {
+        hasher.update(b"\0code:");
+        hasher.update(Sha256::digest(content.as_bytes()));
+    }
+    Ok(Grounding {
         block,
         annotated_content,
         hash: hex::encode(hasher.finalize()),
-    }
+    })
 }
 
 fn annotate(ctx: &GroundingContext, entity: &Entity, content: &str) -> Option<String> {
@@ -360,8 +370,10 @@ fn annotate(ctx: &GroundingContext, entity: &Entity, content: &str) -> Option<St
     (annotated != content).then_some(annotated)
 }
 
-/// Lines in priority order, deduplicated, not yet capped.
-fn collect_lines(ctx: &GroundingContext, entity: &Entity, content: &str) -> Vec<String> {
+/// Lines in priority order, deduplicated, not yet capped. Within a priority
+/// bucket lines are sorted, so the result does not depend on the order the
+/// database returns edges or facts in. A read error fails the build.
+fn collect_lines(ctx: &GroundingContext, entity: &Entity, content: &str) -> Result<Vec<String>> {
     let mut own = Vec::new(); // 1
     let mut targets = Vec::new(); // 2
     let mut fields = Vec::new(); // 3
@@ -382,12 +394,14 @@ fn collect_lines(ctx: &GroundingContext, entity: &Entity, content: &str) -> Vec<
         ("writes", "writes"),
         ("uses_table", "uses table"),
     ] {
-        let edges = ctx
-            .db
-            .edge_get_for_entity(&entity.id, EdgeDirection::Outbound, Some(kind), EDGE_LIMIT)
-            .unwrap_or_default();
+        let edges = ctx.db.edge_get_for_entity(
+            &entity.id,
+            EdgeDirection::Outbound,
+            Some(kind),
+            EDGE_LIMIT,
+        )?;
         for edge in edges {
-            let Ok(Some(target)) = ctx.db.entity_get_by_id(&edge.to_entity_id) else {
+            let Some(target) = ctx.db.entity_get_by_id(&edge.to_entity_id)? else {
                 continue;
             };
             let name = &target.canonical_name;
@@ -404,7 +418,7 @@ fn collect_lines(ctx: &GroundingContext, entity: &Entity, content: &str) -> Vec<
                     ));
                 }
             }
-            if reference_lines(ctx, verb, &target, &mut targets) {
+            if reference_lines(ctx, verb, &target, &mut targets)? {
                 described = true;
             }
             if !described && let Some(line) = region_line(ctx, verb, &target) {
@@ -413,20 +427,21 @@ fn collect_lines(ctx: &GroundingContext, entity: &Entity, content: &str) -> Vec<
         }
     }
 
-    callee_lines(ctx, entity, &mut callees);
+    callee_lines(ctx, entity, &mut callees)?;
 
     let mut constants = Vec::new(); // 6
     constant_lines(ctx, content, &mut constants);
 
+    let mut buckets = [own, targets, fields, callees, regions, constants];
+    for bucket in &mut buckets {
+        bucket.sort();
+    }
     let mut seen = HashSet::new();
-    own.into_iter()
-        .chain(targets)
-        .chain(fields)
-        .chain(callees)
-        .chain(regions)
-        .chain(constants)
+    Ok(buckets
+        .into_iter()
+        .flatten()
         .filter(|l| seen.insert(l.clone()))
-        .collect()
+        .collect())
 }
 
 /// `(s16, confirmed)`, `(confirmed)`, `(reference, meaning open)`, `(meaning open)`.
@@ -468,7 +483,7 @@ fn reference_lines(
     verb: &str,
     target: &Entity,
     out: &mut Vec<String>,
-) -> bool {
+) -> Result<bool> {
     let mut added = false;
     let mut seen: HashSet<String> = HashSet::new();
     for index in &ctx.links {
@@ -482,7 +497,7 @@ fn reference_lines(
             if !seen.insert(other_entity.clone()) {
                 continue;
             }
-            let Ok(Some(re)) = ctx.db.entity_get_by_id(&other_entity) else {
+            let Some(re) = ctx.db.entity_get_by_id(&other_entity)? else {
                 continue;
             };
             let anchored = reference.engine.facts_for_entity(&re.id);
@@ -496,10 +511,9 @@ fn reference_lines(
                 target.canonical_name,
                 confidence_suffix(&["reference"], &fact_confidence(reference, &re))
             );
-            let edges = ctx
-                .db
-                .edge_get_for_entity(&re.id, EdgeDirection::Both, Some("affects"), 100)
-                .unwrap_or_default();
+            let edges =
+                ctx.db
+                    .edge_get_for_entity(&re.id, EdgeDirection::Both, Some("affects"), 100)?;
             let mut variants: Vec<String> = Vec::new();
             for edge in edges {
                 let other = if edge.from_entity_id == re.id {
@@ -507,7 +521,7 @@ fn reference_lines(
                 } else {
                     &edge.from_entity_id
                 };
-                if let Ok(Some(v)) = ctx.db.entity_get_by_id(other)
+                if let Some(v) = ctx.db.entity_get_by_id(other)?
                     && v.kind == "fact_variant"
                     && let Some(d) = v.description.as_deref()
                 {
@@ -522,6 +536,7 @@ fn reference_lines(
             }
             // The variants go between the reference summary and the line's end,
             // so the line still ends with a confidence.
+            variants.sort();
             for v in variants {
                 line.push_str(". ");
                 line.push_str(&v);
@@ -530,7 +545,7 @@ fn reference_lines(
             added = true;
         }
     }
-    added
+    Ok(added)
 }
 
 /// Confidence label of the fact a reference-corpus entity stands for.
@@ -568,22 +583,19 @@ fn region_line(ctx: &GroundingContext, verb: &str, target: &Entity) -> Option<St
 
 /// Direct callees with a routine fact. A name shared by several candidates is
 /// listed once as ambiguous, never with one candidate's fact.
-fn callee_lines(ctx: &GroundingContext, entity: &Entity, out: &mut Vec<String>) {
-    let edges = ctx
-        .db
-        .edge_get_for_entity(
-            &entity.id,
-            EdgeDirection::Outbound,
-            Some("calls"),
-            EDGE_LIMIT,
-        )
-        .unwrap_or_default();
+fn callee_lines(ctx: &GroundingContext, entity: &Entity, out: &mut Vec<String>) -> Result<()> {
+    let edges = ctx.db.edge_get_for_entity(
+        &entity.id,
+        EdgeDirection::Outbound,
+        Some("calls"),
+        EDGE_LIMIT,
+    )?;
     let mut callees: Vec<Entity> = Vec::new();
     for edge in edges {
         if callees.iter().any(|c| c.id == edge.to_entity_id) {
             continue;
         }
-        if let Ok(Some(c)) = ctx.db.entity_get_by_id(&edge.to_entity_id) {
+        if let Some(c) = ctx.db.entity_get_by_id(&edge.to_entity_id)? {
             callees.push(c);
         }
     }
@@ -620,6 +632,7 @@ fn callee_lines(ctx: &GroundingContext, entity: &Entity, out: &mut Vec<String>) 
             ));
         }
     }
+    Ok(())
 }
 
 fn constant_lines(ctx: &GroundingContext, content: &str, out: &mut Vec<String>) {

@@ -264,7 +264,7 @@ fn stale_entities(
         else {
             continue;
         };
-        let grounding = ctx.build_for(entity, &content);
+        let grounding = ctx.build_for(entity, &content)?;
         let existing = by_entity.get(&entity.id).map(Vec::as_slice).unwrap_or(&[]);
         if let Some((reason, old_hash, old_model)) = classify(&grounding, existing) {
             out.push(StaleEntry {
@@ -304,7 +304,7 @@ fn stale_summaries(
         else {
             continue;
         };
-        let grounding = ctx.build_for(&entity, &chunk.content);
+        let grounding = ctx.build_for(&entity, &chunk.content)?;
         // Like the pass, any existing summary of the chunk counts.
         let existing: Vec<Existing> = db
             .summary_get(&corpus.id, &SummaryTargetKind::Chunk, &chunk.id)?

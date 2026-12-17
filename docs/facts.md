@@ -325,7 +325,20 @@ below them, are also not re-derived (they carry no grounding).
 (`NULL`). They count as having an empty grounding: a corpus without facts is
 not re-derived after upgrading, while an entity that now has grounding is
 stale, since its artifact was made without it. Applying the migration needs no
-LLM run.
+LLM run. Migration 020 is forward-only: an older binary refuses a database
+that has it.
+
+**Determinism.** The grounding hash does not depend on the order the database
+returns rows in: edges are read in a fixed order, and the lines of each
+priority bucket are sorted before deduplication and rendering. Reinserting
+edges in another order leaves the hash, and so the artifacts, untouched. A
+failed read fails the build rather than producing a different hash.
+
+**Code edits.** Nothing upstream re-derives a purpose or contract when only a
+function's body changes (they are skipped by grounding hash alone). So for an
+entity with a non-empty grounding, the hash also covers a digest of the
+entity's own source chunk: an edit re-derives that entity and only it.
+An entity with no grounding keeps its empty hash and its existing artifacts.
 
 `--full` still re-derives everything. `--grounding none` run over artifacts made
 with grounding re-derives them too (their grounding is now empty); pass the
@@ -342,7 +355,10 @@ No LLM. Lists the entities whose current grounding hash differs from their
 artifact's, with the reason (`grounding changed`, or `no artifact` when the
 pass has not produced one), and a count per pass. `--entities` takes the same
 clauses as `calli index`. An entity counts as up to date when an artifact of
-any model has the current hash; the passes decide per model.
+any model has the current hash; the passes decide per model, so with
+per-model routing an entity can be listed as up to date here while the pass
+would still derive it for a model that has no artifact. `calli stale` always
+uses the default grounding mode (`full`); it has no `--grounding` flag.
 
 `--why` prints the previous and the current block. The previous block is read
 from the Layer-2 cache entry the artifact was derived under (the block is
