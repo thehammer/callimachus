@@ -762,7 +762,7 @@ async fn a_calibrated_estimate_is_stored_with_what_it_was_calibrated_from() {
     );
 }
 
-// ── the estimate log in storage (migration 022) ──────────────────────────────
+// ── the estimate log in storage ──────────────────────────────
 
 fn row(corpus: &str, pass: &str, selection: &str, at: &str, calls: u64) -> EstimateRecord {
     EstimateRecord {

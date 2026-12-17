@@ -342,7 +342,7 @@ Observed in recorded runs (absence is not proof):
 | `observed running in states: a, b` | named states of the routine, sorted; `observed running in no named state` when it ran only outside them; omitted when the config names no states |
 | `never observed running in any recorded run` | a static-only routine; it replaces the three lines after it |
 | `blocks: R of N reached; never reached: ranges` | block-level coverage; adjacent static-only blocks are one range; at most 4 ranges, then ` and N more`; omitted without a block list |
-| `entered from routines: ...` | the routines holding the `from` of the entering edges (the snapshot's first 8), sorted by address, at most 4, then ` and N more`; instruction addresses are not shown |
+| `entered from routines: ...` | the routines holding the `from` of the entering edges (every distinct calling routine in the snapshot), sorted by address, at most 4, then ` and N more`; instruction addresses are not shown |
 | `dispatched through table T (indices observed: 0-3)` | for each code table (at most 3, then ` and N more`) in which the routine is the target at observed indices; only the indices where the routine is the target |
 | `topics: t (by fact), u (by edge)` | the routine's topics, sorted by topic name |
 
@@ -362,9 +362,9 @@ an entity only when its lines change. The lines therefore carry only the *qualit
 picture: never frame numbers, run ids, run counts or frame counts. Adding a run that
 executes only blocks already reached, in states already seen, from callers already seen,
 changes no hash: `calli stale` lists nothing and an index run makes no LLM call. A run that
-reaches one new block of a routine changes that routine's hash only. (A routine with more
-than 8 entering edges can change its entered-from line when a new run's edge sorts among the
-snapshot's first 8; the snapshot keeps the earliest.)
+reaches one new block of a routine changes that routine's hash only. (The entered-from line is built from the routine's full set of
+distinct calling routines, which the snapshot records sorted by address with no frame ordering;
+it is capped only when rendered, so a new run's edges change it only by adding a calling routine.)
 
 `calli kb build` ends with `N entities have changed grounding (observed); run calli stale
 <corpus> to list them` (purpose pass only; `0 entities have changed grounding (observed)`
@@ -388,6 +388,9 @@ grounding mode, and counts input tokens with one rule (characters / 3.5, rounded
 provider's per-call overhead). Each real LLM pass records, in the run log, its calls, actual
 input and output tokens, the input tokens the rule predicted, and its entity-selection digest.
 
+Calibration pools on the base model's name. With tier routing on, calls made on other tiers
+are pooled with it, so the figures are approximate.
+
 For a pass and model, once the run log holds at least 20 completed calls (with recorded
 tokens), the estimate uses their mean output tokens per call and their actual/predicted input
 ratio, and the table says `calibrated from N calls`. With fewer it uses the defaults (half of
@@ -397,7 +400,11 @@ labelled so.
 
 The estimate is stored per (corpus, pass, selection digest). `calli inspect runs <corpus>`
 shows each run's actual calls, tokens and cost next to the estimate made for the same pass and
-selection (same `--entities` and `--grounding` flags) in the 24 hours before it.
+selection in the 24 hours before it.
+
+The selection digest covers `--entities` (order and duplicates ignored) and `--grounding` only.
+An omitted `--grounding` is keyed as `default`, so it does not match an explicit value that
+happens to equal the corpus default. `--full` and the caps are not part of the digest.
 
 ## MCP tools
 

@@ -27,10 +27,7 @@ const MAX_TABLES: usize = 3;
 pub struct Observations {
     snapshot: Snapshot,
     by_entity: HashMap<String, usize>,
-    /// `(start, end, routine index)` over routine ranges, sorted by start.
-    range_spans: Vec<(u64, u64, usize)>,
-    /// The same over block extents, for pcs outside every range.
-    block_spans: Vec<(u64, u64, usize)>,
+    by_address: HashMap<u64, usize>,
 }
 
 /// True when the snapshot has at least one resolved run: only then do
@@ -44,23 +41,15 @@ impl Observations {
         // The per-run block rows are large and not needed here.
         snapshot.observations = Vec::new();
         let mut by_entity = HashMap::new();
-        let mut range_spans = Vec::new();
-        let mut block_spans = Vec::new();
+        let mut by_address = HashMap::new();
         for (i, r) in snapshot.routines.iter().enumerate() {
             by_entity.insert(r.entity_id.clone(), i);
-            range_spans.extend(r.ranges.iter().map(|&(a, b)| (a, b, i)));
-            block_spans.extend(r.blocks.iter().map(|&b| {
-                let block = &snapshot.blocks[b];
-                (block.start, block.end, i)
-            }));
+            by_address.insert(r.address, i);
         }
-        range_spans.sort();
-        block_spans.sort();
         Self {
             snapshot,
             by_entity,
-            range_spans,
-            block_spans,
+            by_address,
         }
     }
 
@@ -155,24 +144,19 @@ impl Observations {
     }
 
     fn entered_line(&self, routine: &Routine) -> Option<String> {
-        let mut callers: Vec<usize> = routine
-            .entered_from
+        let callers: Vec<&Routine> = routine
+            .entered_by
             .iter()
-            .filter_map(|e| self.routine_containing(e.from))
-            .filter(|&r| self.snapshot.routines[r].address != routine.address)
+            .filter_map(|a| self.by_address.get(a))
+            .map(|&i| &self.snapshot.routines[i])
             .collect();
-        callers.sort_by_key(|&r| self.snapshot.routines[r].address);
-        callers.dedup();
         if callers.is_empty() {
             return None;
         }
         let shown: Vec<String> = callers
             .iter()
             .take(MAX_ROUTINES)
-            .map(|&r| {
-                let c = &self.snapshot.routines[r];
-                format!("{} ({})", c.name, fmt_addr(c.address))
-            })
+            .map(|c| format!("{} ({})", c.name, fmt_addr(c.address)))
             .collect();
         Some(format!(
             "- entered from routines: {}{}",
@@ -212,11 +196,6 @@ impl Observations {
             more(total, MAX_TABLES)
         ))
     }
-
-    /// Index of the routine whose range (or, failing that, block) holds `pc`.
-    fn routine_containing(&self, pc: u64) -> Option<usize> {
-        span_lookup(&self.range_spans, pc).or_else(|| span_lookup(&self.block_spans, pc))
-    }
 }
 
 fn topic_line(routine: &Routine) -> Option<String> {
@@ -230,16 +209,6 @@ fn topic_line(routine: &Routine) -> Option<String> {
         .map(|t| format!("{} (by {})", t.topic, t.basis))
         .collect();
     Some(format!("- topics: {}", shown.join(", ")))
-}
-
-fn span_lookup(spans: &[(u64, u64, usize)], pc: u64) -> Option<usize> {
-    let end = spans.partition_point(|s| s.0 <= pc);
-    spans[..end]
-        .iter()
-        .rev()
-        .take(8)
-        .find(|s| pc <= s.1)
-        .map(|s| s.2)
 }
 
 /// `" and N more"` when `total` exceeds `shown`, else empty.

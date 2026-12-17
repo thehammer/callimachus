@@ -220,6 +220,7 @@ impl Snap {
                     frame: 10 + i as u64,
                 })
                 .collect(),
+            entered_by: vec![],
             runs: 1,
             poked_runs: 0,
         });
@@ -240,12 +241,52 @@ impl Snap {
         self
     }
 
-    pub fn build(self) -> Snapshot {
+    pub fn build(mut self) -> Snapshot {
+        self.resolve_callers();
         self.snapshot
     }
 
+    /// Fill each routine's `entered_by` from its entering pcs: the other
+    /// routines whose ranges (or, failing that, blocks) hold them.
+    fn resolve_callers(&mut self) {
+        let s = &mut self.snapshot;
+        let holder = |pc: u64| -> Option<u64> {
+            let by_range = s
+                .routines
+                .iter()
+                .find(|r| r.ranges.iter().any(|&(a, b)| a <= pc && pc <= b));
+            let by_block = || {
+                s.routines.iter().find(|r| {
+                    r.blocks
+                        .iter()
+                        .any(|&b| s.blocks[b].start <= pc && pc <= s.blocks[b].end)
+                })
+            };
+            by_range.or_else(by_block).map(|r| r.address)
+        };
+        let by: Vec<Vec<u64>> = s
+            .routines
+            .iter()
+            .map(|r| {
+                let mut v: Vec<u64> = r
+                    .entered_from
+                    .iter()
+                    .filter_map(|e| holder(e.from))
+                    .filter(|&a| a != r.address)
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            })
+            .collect();
+        for (r, v) in s.routines.iter_mut().zip(by) {
+            r.entered_by = v;
+        }
+    }
+
     /// Store as the corpus's newest snapshot.
-    pub fn store(self, db: &dyn StorageBackend) -> Snapshot {
+    pub fn store(mut self, db: &dyn StorageBackend) -> Snapshot {
+        self.resolve_callers();
         store_snapshot(db, &self.snapshot);
         self.snapshot
     }

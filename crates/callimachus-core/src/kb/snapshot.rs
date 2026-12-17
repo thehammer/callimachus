@@ -122,6 +122,11 @@ pub struct Routine {
     pub first: Option<FirstSeen>,
     /// Edges into the entry from outside the routine, earliest first (≤ 8).
     pub entered_from: Vec<EnteredFrom>,
+    /// Addresses of every distinct other routine holding the `from` of an
+    /// entering edge, ascending, uncapped. Independent of frames and run
+    /// order, so a new run changes it only by adding a calling routine.
+    #[serde(default)]
+    pub entered_by: Vec<u64>,
     pub runs: u32,
     pub poked_runs: u32,
 }

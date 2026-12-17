@@ -619,8 +619,9 @@ async fn scaled_lab(n: u64) -> (Arc<SqliteBackend>, Arc<toy::Toy>) {
 
 /// Backend calls made by a no-op `find_stale` and by a no-op summarize and
 /// purpose pass (none may make an LLM call), over `n` functions.
-async fn noop_queries(n: u64) -> [(&'static str, u64); 3] {
+async fn noop_queries(n: u64) -> ([(&'static str, u64); 3], std::time::Duration) {
     let (db, toy) = scaled_lab(n).await;
+    let started = std::time::Instant::now();
     let hooked = HookedBackend::new(db.clone());
     let as_db: Arc<dyn StorageBackend> = hooked.clone();
 
@@ -671,13 +672,13 @@ async fn noop_queries(n: u64) -> [(&'static str, u64); 3] {
         );
         counts[slot].1 = hooked.total();
     }
-    counts
+    (counts, started.elapsed())
 }
 
 #[tokio::test]
 async fn a_no_op_rebuild_makes_no_llm_call_and_its_backend_queries_grow_linearly() {
-    let small = noop_queries(20).await;
-    let large = noop_queries(40).await;
+    let (small, _) = noop_queries(20).await;
+    let (large, _) = noop_queries(40).await;
 
     for ((what, n), (_, n2)) in small.iter().zip(large.iter()) {
         eprintln!("backend calls for 20 / 40 functions, {what}: {n} / {n2}");
@@ -690,4 +691,57 @@ async fn a_no_op_rebuild_makes_no_llm_call_and_its_backend_queries_grow_linearly
             "{what}: {n} queries for 20 functions, {n2} for 40"
         );
     }
+}
+
+/// The wall-clock twin of the query-count pin above, at sizes where the time
+/// is measurable. Slow, so it is skipped by default:
+/// `cargo test --release -p callimachus-core --test observed_stability -- --ignored a_no_op_rebuild_takes_time`
+#[tokio::test]
+#[ignore = "slow: builds 1,000 and 2,000 functions; run with --ignored"]
+async fn a_no_op_rebuild_takes_time_that_grows_at_most_linearly() {
+    let (small, t1) = noop_queries(1_000).await;
+    let (large, t2) = noop_queries(2_000).await;
+
+    for ((what, n), (_, n2)) in small.iter().zip(large.iter()) {
+        eprintln!("backend calls for 1000 / 2000 functions, {what}: {n} / {n2}");
+        assert!(*n2 as f64 <= 2.2 * *n as f64 + 50.0, "{what}: {n} -> {n2}");
+    }
+    let ratio = t2.as_secs_f64() / t1.as_secs_f64();
+    eprintln!("no-op time for 1000 / 2000 functions: {t1:?} / {t2:?} (x{ratio:.2})");
+    // Linear is 2x; a quadratic scan would be 4x. Margin for noise.
+    assert!(ratio < 3.0, "{t1:?} for 1000 functions, {t2:?} for 2000");
+}
+
+// ── the entered-from line does not depend on frame order ─────────────────────
+
+#[tokio::test]
+async fn entering_sites_seen_earlier_by_a_new_run_leave_the_entered_line_and_hash_alone() {
+    // F1 is entered from sites in F2, F3 and F4, 12 distinct sites in all (more
+    // than the snapshot's entering-edge cap), at late frames.
+    let sites: Vec<u64> = vec![
+        0x2002, 0x2004, 0x2006, 0x2008, 0x2022, 0x2024, 0x3002, 0x3004, 0x3006, 0x4002, 0x4004,
+        0x4012,
+    ];
+    let mut late = spec("r0").executes_in(1, &[0x1000], 5);
+    for (i, &site) in sites.iter().enumerate() {
+        late = late.edge(site, 0x1000, 500 + i as u64);
+    }
+    let lab = Lab::new();
+    assert!(lab.record(late).stored);
+    let derived = lab.derive().await;
+    assert!(derived.calls > 0);
+    let (hashes, block) = (lab.hashes(), lab.block(F1));
+    assert!(block.contains("- entered from routines:"), "{block}");
+
+    // A new run enters F1 from the same sites, but at earlier frames.
+    let mut r2 = spec("r2").executes_in(1, &[0x1000], 5);
+    for (i, &site) in sites.iter().enumerate() {
+        r2 = r2.edge(site, 0x1000, 1 + i as u64);
+    }
+    lab.record(r2);
+
+    assert_eq!(lab.block(F1), block);
+    assert_eq!(lab.hashes(), hashes);
+    assert!(lab.stale().is_empty());
+    assert_eq!(lab.derive().await.calls, 0);
 }
