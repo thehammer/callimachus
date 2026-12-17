@@ -3,7 +3,9 @@
 //!
 //! The build never calls an LLM and makes no network call.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
@@ -11,12 +13,16 @@ use crate::corrections::CorrectionsEngine;
 use crate::corrections::address::mask_from_config;
 use crate::error::{CalError, Result};
 use crate::storage::StorageBackend;
+use crate::storage::kb_store::KbRunCacheRow;
 
+use super::checks::CheckContext;
+use super::claims::{ClaimSet, ClaimsContext, Reason, parse_reasons};
 use super::code_map::CodeMap;
 use super::config::KbConfig;
 use super::coverage::{FactInput, JoinInput, RunInput, StaticEdge, join};
-use super::evidence::{load_run, read_run_id};
+use super::evidence::{CachedRun, RunDataCache, load_run_with, read_run_id};
 use super::snapshot::Snapshot;
+use super::status::{ClaimsInput, LlmArtifacts, apply};
 
 /// Static edge kinds the build and queries use.
 pub const STATIC_EDGE_KINDS: [&str; 3] = ["reads", "writes", "uses_table"];
@@ -29,10 +35,65 @@ pub struct BuildOutcome {
     pub previous: Option<Snapshot>,
     /// False when the result equals the latest stored snapshot (nothing stored).
     pub stored: bool,
+    /// Runs whose data files were parsed by this build; the others came from
+    /// the parsed-run cache (keyed by their file hashes).
+    pub parsed_runs: usize,
+    /// Runs whose parsed data could not be cached, with why (reported in the
+    /// build output).
+    pub uncached: Vec<String>,
+}
+
+/// Largest encoded run data stored in the cache. A bigger run is not cached
+/// and is read and parsed in full on every build (the build output says so).
+pub const MAX_CACHE_BODY: usize = 256 * 1024 * 1024;
+
+/// Parsed run data persisted in the store, one row per registered run.
+struct StoreCache<'a> {
+    db: &'a dyn StorageBackend,
+    corpus_id: &'a str,
+    /// Runs that could not be cached, with why.
+    uncached: Mutex<Vec<String>>,
+}
+
+impl RunDataCache for StoreCache<'_> {
+    fn get(&self, run_id: &str) -> Option<CachedRun> {
+        let row = self.db.kb_run_cache_get(self.corpus_id, run_id).ok()??;
+        Some(CachedRun {
+            key: row.data_key,
+            stats: serde_json::from_str(&row.stats).ok()?,
+            body: row.body,
+        })
+    }
+
+    fn put(&self, run_id: &str, entry: &CachedRun) -> std::result::Result<(), String> {
+        let fail = |why: String| {
+            tracing::warn!("kb: run {run_id} not cached: {why}");
+            if let Ok(mut u) = self.uncached.lock() {
+                u.push(format!("run {run_id} not cached: {why}"));
+            }
+            Err(why)
+        };
+        if entry.body.len() > MAX_CACHE_BODY {
+            return fail(format!(
+                "its parsed data is {} bytes, over the {MAX_CACHE_BODY} byte limit; it is read and parsed in full on every build",
+                entry.body.len()
+            ));
+        }
+        let stats = serde_json::to_string(&entry.stats).map_err(|e| e.to_string())?;
+        let row = KbRunCacheRow {
+            data_key: entry.key.clone(),
+            stats,
+            body: entry.body.clone(),
+        };
+        match self.db.kb_run_cache_put(self.corpus_id, run_id, &row) {
+            Ok(()) => Ok(()),
+            Err(e) => fail(e.to_string()),
+        }
+    }
 }
 
 /// The corpus's evidence root (`evidence_root` in the corpus config), when set.
-fn evidence_root(config: &serde_json::Value) -> Option<std::path::PathBuf> {
+pub(crate) fn evidence_root(config: &serde_json::Value) -> Option<std::path::PathBuf> {
     config
         .get("evidence_root")
         .and_then(|v| v.as_str())
@@ -101,6 +162,17 @@ pub fn static_edges(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<Stat
 
 /// Load every registered run, verified against the corpus's program hash.
 pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInput>> {
+    load_runs_with(db, corpus_id, &super::evidence::NoCache).map(|(runs, _)| runs)
+}
+
+/// [`load_runs`] with a parse cache; also returns how many runs were parsed.
+/// Run paths stay as registered (relative to the evidence root when the
+/// folder is under it), so moving the evidence root changes no snapshot.
+pub fn load_runs_with(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    cache: &dyn RunDataCache,
+) -> Result<(Vec<RunInput>, usize)> {
     let corpus = db.corpus_require(corpus_id)?;
     let cartridge = corpus
         .config
@@ -108,6 +180,7 @@ pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInpu
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let mut out = Vec::new();
+    let mut parsed = 0;
     let root = evidence_root(&corpus.config);
     for (id, stored) in db.kb_run_list(corpus_id)? {
         let relative = Path::new(&stored).is_relative();
@@ -117,7 +190,7 @@ pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInpu
         };
         let unresolved = |reason: String| RunInput::Unresolved {
             id: id.clone(),
-            path: path.clone(),
+            path: stored.clone(),
             reason,
         };
         if relative && root.is_none() {
@@ -126,15 +199,21 @@ pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInpu
             ));
             continue;
         }
-        out.push(match load_run(Path::new(&path), cartridge.as_deref()) {
-            Ok(run) if run.id != id => {
-                unresolved(format!("id differs: run.json says {:?}", run.id))
-            }
-            Ok(run) => RunInput::Resolved(Box::new(run)),
-            Err(reason) => unresolved(reason),
-        });
+        out.push(
+            match load_run_with(Path::new(&path), cartridge.as_deref(), cache) {
+                Ok((run, _)) if run.id != id => {
+                    unresolved(format!("id differs: run.json says {:?}", run.id))
+                }
+                Ok((mut run, was_parsed)) => {
+                    parsed += usize::from(was_parsed);
+                    run.location = stored.clone();
+                    RunInput::Resolved(Box::new(run))
+                }
+                Err(reason) => unresolved(reason),
+            },
+        );
     }
-    Ok(out)
+    Ok((out, parsed))
 }
 
 /// sha256 over the code map's source digest, each run's id and file hashes
@@ -147,6 +226,37 @@ pub fn input_digest(
     edges: &[StaticEdge],
     address_mask: Option<u64>,
     config_bytes: &[u8],
+) -> String {
+    input_digest_with(
+        code,
+        runs,
+        facts,
+        edges,
+        address_mask,
+        config_bytes,
+        &ClaimsInputs::default(),
+    )
+}
+
+/// The claims-side inputs of a build: claims files, reasons and the LLM
+/// artifacts (counted, never claims).
+#[derive(Debug, Clone, Default)]
+pub struct ClaimsInputs {
+    pub claims: ClaimSet,
+    pub reasons: Vec<Reason>,
+    pub llm: LlmArtifacts,
+}
+
+/// [`input_digest`] plus the claims (canonical and order-independent),
+/// the reasons and the LLM artifacts.
+pub fn input_digest_with(
+    code: &CodeMap,
+    runs: &[RunInput],
+    facts: &[FactInput],
+    edges: &[StaticEdge],
+    address_mask: Option<u64>,
+    config_bytes: &[u8],
+    claims: &ClaimsInputs,
 ) -> String {
     let mut h = Sha256::new();
     h.update(b"code\0");
@@ -197,7 +307,140 @@ pub fn input_digest(
     h.update(format!("{address_mask:?}").as_bytes());
     h.update(b"\0config\0");
     h.update(config_bytes);
+    h.update(b"\0claims\0");
+    h.update(claims.claims.digest_text().as_bytes());
+    h.update(b"\0reasons\0");
+    for r in &claims.reasons {
+        h.update(format!("{r:?}\n").as_bytes());
+    }
+    h.update(b"\0llm\0");
+    h.update(claims.llm.count.to_string().as_bytes());
+    for p in &claims.llm.purposes {
+        h.update(b"\0");
+        h.update(p.as_bytes());
+    }
     hex::encode(h.finalize())
+}
+
+/// Read a file named by the config, relative to the config file's folder.
+fn read_relative(config_file: &str, name: &str) -> Result<(String, Vec<u8>)> {
+    let base = Path::new(config_file).parent().unwrap_or(Path::new(""));
+    let path = base.join(name);
+    let bytes =
+        std::fs::read(&path).map_err(|e| CalError::Other(format!("{config_file}: {name}: {e}")))?;
+    Ok((name.to_string(), bytes))
+}
+
+/// Read and validate the claims files and the reasons file the config names.
+pub fn load_claims(
+    config: &KbConfig,
+    config_file: &str,
+    facts: &[FactInput],
+) -> Result<(ClaimSet, Vec<Reason>)> {
+    let has = |id: &str, kind: Option<&str>| {
+        facts
+            .iter()
+            .any(|f| f.fact.id == id && kind.is_none_or(|k| f.fact.kind == k))
+    };
+    let is_variable = |id: &str| has(id, Some("variable"));
+    let is_table = |id: &str| has(id, Some("table"));
+    let is_fact = |id: &str| has(id, None);
+    let ctx = ClaimsContext {
+        check: CheckContext {
+            config,
+            is_variable: &is_variable,
+            is_table: &is_table,
+        },
+        is_fact: &is_fact,
+    };
+    let mut set = ClaimSet::default();
+    for name in &config.claims {
+        let (name, bytes) = read_relative(config_file, name)?;
+        set.add_file(&bytes, &name, &ctx)
+            .map_err(|e| CalError::Other(e.to_string()))?;
+    }
+    let reasons = match &config.reasons {
+        None => vec![],
+        Some(name) => {
+            let (name, bytes) = read_relative(config_file, name)?;
+            parse_reasons(&bytes, &name).map_err(|e| CalError::Other(e.to_string()))?
+        }
+    };
+    Ok((set, reasons))
+}
+
+/// The corpus's LLM artifacts: summaries, purposes and contracts (counted
+/// once per target and kind), and the entities with a purpose.
+pub fn llm_artifacts(db: &dyn StorageBackend, corpus_id: &str) -> Result<LlmArtifacts> {
+    let summaries: BTreeSet<String> = db
+        .summary_list(corpus_id)?
+        .into_iter()
+        .map(|s| s.target_id)
+        .collect();
+    let purposes: BTreeSet<String> = db
+        .purpose_list(corpus_id)?
+        .into_iter()
+        .map(|p| p.entity_id)
+        .collect();
+    let contracts: BTreeSet<String> = db
+        .contract_list(corpus_id)?
+        .into_iter()
+        .map(|c| c.entity_id)
+        .collect();
+    Ok(LlmArtifacts {
+        count: (summaries.len() + purposes.len() + contracts.len()) as u64,
+        purposes,
+    })
+}
+
+/// Resolve a claim's `about` entry to entity ids: an address (a routine of
+/// the code map, else entities with that canonical address), a fact id (its
+/// anchors, else its materialised entity) or an entity name or id.
+fn resolve_about(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    code: &CodeMap,
+    facts: &[FactInput],
+    about: &str,
+) -> Vec<String> {
+    use crate::corrections::address::{canonical, parse_address};
+    let mut out = BTreeSet::new();
+    if let Some(a) = parse_address(about).filter(|_| about.starts_with("0x")) {
+        if let Some(f) = code.functions.iter().find(|f| f.address == a) {
+            out.insert(format!("{corpus_id}:{}", f.entity_key));
+        } else {
+            let name = canonical(a);
+            for e in db.entity_find_by_name(corpus_id, &name).unwrap_or_default() {
+                if e.canonical_name.eq_ignore_ascii_case(&name)
+                    || e.aliases.iter().any(|x| x.eq_ignore_ascii_case(&name))
+                {
+                    out.insert(e.id);
+                }
+            }
+        }
+        return out.into_iter().collect();
+    }
+    if let Some(f) = facts.iter().find(|f| f.fact.id == about) {
+        if f.anchors.is_empty() {
+            let id = format!("{corpus_id}:fact.{about}");
+            if db.entity_get_by_id(&id).ok().flatten().is_some() {
+                out.insert(id);
+            }
+        } else {
+            out.extend(f.anchors.iter().cloned());
+        }
+        return out.into_iter().collect();
+    }
+    if let Ok(Some(e)) = db.entity_get_by_id(about) {
+        out.insert(e.id);
+        return out.into_iter().collect();
+    }
+    for e in db.entity_find_by_name(corpus_id, about).unwrap_or_default() {
+        if e.canonical_name == about || e.aliases.iter().any(|x| x == about) {
+            out.insert(e.id);
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Compute the snapshot for a corpus without storing it.
@@ -208,6 +451,26 @@ pub fn compute(
     config_bytes: &[u8],
     config_file: &str,
 ) -> Result<Snapshot> {
+    compute_with(
+        db,
+        corpus_id,
+        code,
+        config_bytes,
+        config_file,
+        &super::evidence::NoCache,
+    )
+    .map(|(s, _)| s)
+}
+
+/// [`compute`] with a parse cache; also returns how many runs were parsed.
+fn compute_with(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    code: &CodeMap,
+    config_bytes: &[u8],
+    config_file: &str,
+    cache: &dyn RunDataCache,
+) -> Result<(Snapshot, usize)> {
     code.validate()
         .map_err(|e| CalError::Other(format!("invalid code map: {e}")))?;
     let corpus = db.corpus_require(corpus_id)?;
@@ -220,10 +483,16 @@ pub fn compute(
     };
     let config = KbConfig::parse(config_bytes, config_file, &is_variable)
         .map_err(|e| CalError::Other(e.to_string()))?;
-    let runs = load_runs(db, corpus_id)?;
+    let (claims, reasons) = load_claims(&config, config_file, &facts)?;
+    let claims = ClaimsInputs {
+        claims,
+        reasons,
+        llm: llm_artifacts(db, corpus_id)?,
+    };
+    let (runs, parsed) = load_runs_with(db, corpus_id, cache)?;
     let edges = static_edges(db, corpus_id)?;
-    let digest = input_digest(code, &runs, &facts, &edges, mask, config_bytes);
-    Ok(join(&JoinInput {
+    let digest = input_digest_with(code, &runs, &facts, &edges, mask, config_bytes, &claims);
+    let mut snapshot = join(&JoinInput {
         corpus_id,
         code,
         facts: &facts,
@@ -232,7 +501,21 @@ pub fn compute(
         runs: &runs,
         address_mask: mask,
         input_digest: digest,
-    }))
+    });
+    let resolve = |about: &str| resolve_about(db, corpus_id, code, &facts, about);
+    apply(
+        &mut snapshot,
+        &ClaimsInput {
+            facts: &facts,
+            claims: &claims.claims,
+            reasons: &claims.reasons,
+            config: &config,
+            runs: &runs,
+            resolve_about: &resolve,
+            llm: &claims.llm,
+        },
+    );
+    Ok((snapshot, parsed))
 }
 
 /// `kb build`: compute and store the snapshot. When the result equals the
@@ -245,7 +528,22 @@ pub fn build(
     config_bytes: &[u8],
     config_file: &str,
 ) -> Result<BuildOutcome> {
-    let snapshot = compute(db, corpus_id, code, config_bytes, config_file)?;
+    let cache = StoreCache {
+        db,
+        corpus_id,
+        uncached: Mutex::new(Vec::new()),
+    };
+    let (snapshot, parsed_runs) =
+        compute_with(db, corpus_id, code, config_bytes, config_file, &cache)?;
+    // Keep the cache of every registered run, resolved or not: a run whose
+    // folder is only temporarily unavailable keeps its row.
+    let keep: Vec<String> = db
+        .kb_run_list(corpus_id)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    db.kb_run_cache_retain(corpus_id, &keep)?;
+    let uncached = cache.uncached.lock().map(|u| u.clone()).unwrap_or_default();
     let body = serde_json::to_string(&snapshot)?;
     let latest = db.kb_snapshot_latest(corpus_id, 1)?.into_iter().next();
     if let Some(row) = &latest
@@ -255,6 +553,8 @@ pub fn build(
             previous: Some(serde_json::from_str(&row.body)?),
             snapshot,
             stored: false,
+            parsed_runs,
+            uncached,
         });
     }
     db.kb_snapshot_put(corpus_id, &snapshot.input_digest, &body)?;
@@ -266,6 +566,8 @@ pub fn build(
         snapshot,
         previous,
         stored: true,
+        parsed_runs,
+        uncached,
     })
 }
 

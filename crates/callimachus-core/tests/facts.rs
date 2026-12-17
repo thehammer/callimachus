@@ -684,10 +684,11 @@ fn list_facts_filters_by_kind_and_topic() {
             corpus_id: GAME.into(),
             kind: kind.map(String::from),
             topic: topic.map(String::from),
+            require_status: None,
         }))
         .facts
-        .into_iter()
-        .map(|f| f.fact.id)
+        .iter()
+        .filter_map(|f| f.listed().map(|f| f.fact.id.clone()))
         .collect();
         ids.sort();
         ids
@@ -714,9 +715,13 @@ fn list_facts_reports_each_facts_anchors() {
         corpus_id: GAME.into(),
         kind: Some("variable".into()),
         topic: None,
+        require_status: None,
     }));
     assert_eq!(out.facts.len(), 1);
-    assert_eq!(out.facts[0].anchors, vec!["game:ram_ff0010"]);
+    assert_eq!(
+        out.facts[0].listed().unwrap().anchors,
+        vec!["game:ram_ff0010"]
+    );
 }
 
 #[test]

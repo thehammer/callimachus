@@ -34,18 +34,22 @@ fn a_valid_run_resolves_with_its_rows_states_and_edges() {
     assert_eq!(run.id, "r1");
     assert_eq!(run.frames, 600);
     assert_eq!(run.code_range, (0, 0x3f_ffff));
-    assert_eq!(run.coverage.len(), 3);
+    assert_eq!(run.data.coverage.len(), 3);
     assert!(
-        run.coverage
+        run.data
+            .coverage
             .iter()
             .any(|c| c.pc == 0x2000 && c.state == 1 && c.first == 40)
     );
-    assert_eq!(run.edges.len(), 1);
-    assert_eq!((run.edges[0].from, run.edges[0].to), (0x1004, 0x2000));
+    assert_eq!(run.data.edges.len(), 1);
+    assert_eq!(
+        (run.data.edges[0].from, run.data.edges[0].to),
+        (0x1004, 0x2000)
+    );
     assert_eq!(run.watch.len(), 1);
     assert_eq!(run.watch[0].address, Some(0xff0010));
     assert!(run.watch[0].state);
-    assert_eq!(run.states.len(), 2);
+    assert_eq!(run.data.states.len(), 2);
 }
 
 #[test]
@@ -473,8 +477,8 @@ fn a_corpus_without_a_program_hash_says_so_instead_of_blaming_the_cartridge() {
 
 // ── Cost of loading many large runs ──────────────────────────────────────────
 
-/// Rows per run: sized for debug builds, where hashing and parsing are slow.
-const ROWS: u64 = 6_000;
+/// Rows per run.
+const ROWS: u64 = 2_000;
 
 /// A run with `rows` coverage rows (distinct pcs, so each run differs by `seed`).
 fn big_run(id: &str, rows: u64, seed: u64) -> RunSpec {
@@ -487,33 +491,21 @@ fn big_run(id: &str, rows: u64, seed: u64) -> RunSpec {
 }
 
 #[test]
-fn reloading_unchanged_large_runs_is_cheap_and_a_changed_file_is_still_caught() {
-    use std::time::Instant;
-
+fn a_data_file_changed_after_loading_is_still_caught() {
+    // Whatever was parsed before, a changed file is caught on the next load:
+    // same path, same length, different bytes. (How many runs a build parses
+    // is checked at the build level, in the adapter's kb_claims tests.)
     let d = tempfile::tempdir().unwrap();
-    let dirs: Vec<_> = (0..6)
+    let dirs: Vec<_> = (0..3)
         .map(|i| big_run(&format!("big{i}"), ROWS, i).write(d.path()))
         .collect();
-
-    let timed = |dirs: &[std::path::PathBuf]| {
-        let t = Instant::now();
-        for dir in dirs {
+    for _ in 0..2 {
+        for dir in &dirs {
             let run = load_run(dir, Some(CART)).expect("loads");
-            assert_eq!(run.coverage.len() as u64, ROWS);
+            assert_eq!(run.data.coverage.len() as u64, ROWS);
         }
-        t.elapsed()
-    };
-    let cold = timed(&dirs);
-    let warm = timed(&dirs);
-    eprintln!("cold {cold:?}, warm {warm:?}");
-    assert!(cold.as_secs() < 60, "cold pass took {cold:?}");
-    assert!(
-        warm < cold,
-        "the second pass over unchanged runs is faster: cold {cold:?}, warm {warm:?}"
-    );
+    }
 
-    // A data file that changed after the first load is caught, whatever was
-    // cached: same path, same length, different bytes.
     let victim = &dirs[0];
     let path = victim.join("coverage.jsonl");
     let mut bytes = std::fs::read(&path).unwrap();
@@ -531,7 +523,7 @@ fn what_a_run_loads_follows_its_files_not_its_path() {
     let first = RunSpec::new("same", CART)
         .executes(&[0x1000], 10)
         .write(d.path());
-    assert_eq!(load_run(&first, Some(CART)).unwrap().coverage.len(), 1);
+    assert_eq!(load_run(&first, Some(CART)).unwrap().data.coverage.len(), 1);
 
     // The folder is rewritten with different, validly hashed content: the
     // new content must load, not the old.
@@ -539,12 +531,12 @@ fn what_a_run_loads_follows_its_files_not_its_path() {
         .executes(&[0x1000, 0x1004, 0x1008], 10)
         .write(d.path());
     assert_eq!(again, first);
-    assert_eq!(load_run(&again, Some(CART)).unwrap().coverage.len(), 3);
+    assert_eq!(load_run(&again, Some(CART)).unwrap().data.coverage.len(), 3);
 
     // The same content at another path loads identically.
     let other = tempfile::tempdir().unwrap();
     let copy = RunSpec::new("same", CART)
         .executes(&[0x1000, 0x1004, 0x1008], 10)
         .write(other.path());
-    assert_eq!(load_run(&copy, Some(CART)).unwrap().coverage.len(), 3);
+    assert_eq!(load_run(&copy, Some(CART)).unwrap().data.coverage.len(), 3);
 }

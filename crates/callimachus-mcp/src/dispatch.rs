@@ -5,9 +5,9 @@ use callimachus_core::query::{
     CollectionSearchInput, CollectionService, CorpusListInput, CorpusOverviewInput,
     CorpusThemesInput, CoverageInput, EntitiesWithoutTestsInput, EntityContractsInput,
     EntityEdgesInput, EntityInput, EntityMeetInput, EntitySearchByAbstractKindInput,
-    ExplainComponentInput, FindInconsistenciesInput, FindSceneInput, FindUnreachableInput,
-    ListAbstractKindsInput, ListFactsInput, QueryService, ReadInput, RelatedInput, SearchInput,
-    SummarizeInput,
+    ExplainComponentInput, FactQueryInput, FindInconsistenciesInput, FindSceneInput,
+    FindUnreachableInput, ListAbstractKindsInput, ListFactsInput, QueryService, ReadInput,
+    RelatedInput, SearchInput, SummarizeInput,
 };
 use callimachus_core::storage::StorageBackend;
 use serde_json::Value;
@@ -200,6 +200,10 @@ pub async fn dispatch(
         },
         "list_facts" => match serde_json::from_value::<ListFactsInput>(args) {
             Ok(input) => serde_json::to_value(qs.list_facts(input)).unwrap_or_else(err_json),
+            Err(e) => invalid_input(e),
+        },
+        "fact" => match serde_json::from_value::<FactQueryInput>(args) {
+            Ok(input) => serde_json::to_value(qs.fact(input)).unwrap_or_else(err_json),
             Err(e) => invalid_input(e),
         },
         "list_scholia" => {

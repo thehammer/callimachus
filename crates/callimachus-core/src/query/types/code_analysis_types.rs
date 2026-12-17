@@ -59,6 +59,9 @@ pub struct ExplainComponentInput {
     pub entity_id: Option<String>,
     pub module_prefix: Option<String>,
     pub max_depth: Option<u8>,
+    /// A topic name: explain the routines of that topic (knowledge base).
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +85,11 @@ pub struct ExplainBlock {
 pub struct ExplainComponentOutput {
     pub narrative: String,
     pub nodes: Vec<ExplainNode>,
+    /// With a knowledge-base build: the component's routines with role and
+    /// status, the variables they read and write (with observed writers and
+    /// states), and the claims about them, contradicted first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb: Option<serde_json::Value>,
 }
 
 /// Greek term for a narrative exposition.

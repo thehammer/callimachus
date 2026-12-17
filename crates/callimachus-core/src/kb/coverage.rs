@@ -395,6 +395,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         })
         .collect();
 
+    let value_changes = value_changes(&resolved, &variables, input.address_mask, &summaries);
     Snapshot {
         format: SNAPSHOT_FORMAT,
         corpus_id: input.corpus_id.to_string(),
@@ -414,7 +415,93 @@ pub fn join(input: &JoinInput) -> Snapshot {
         bytes,
         executed_in_data,
         observations: observed.observations,
+        claims: Vec::new(),
+        llm_artifacts: 0,
+        value_changes,
+        state_sources: config
+            .states
+            .iter()
+            .map(|s| (s.name.clone(), s.source.clone()))
+            .collect(),
+        review: Vec::new(),
+        warnings: Vec::new(),
     }
+}
+
+// ── Value changes ───────────────────────────────────────────────────────────
+
+/// The watch id of a variable in a run: `input`, or the watch whose masked
+/// address equals the variable's. Unlike [`resolve_var`] the watch need not
+/// be part of the state (timeline segments carry every watched value).
+pub fn watched_id(
+    var: &str,
+    watch: &[Watch],
+    variables: &BTreeMap<String, u64>,
+    mask: Option<u64>,
+) -> Option<String> {
+    let w = if var == INPUT_VAR {
+        watch.iter().find(|w| w.id == INPUT_VAR)
+    } else {
+        let addr = *variables.get(var)?;
+        watch
+            .iter()
+            .find(|w| w.address.is_some_and(|a| apply_mask(a, mask) == addr))
+    };
+    w.map(|w| w.id.clone())
+}
+
+/// Per variable fact watched in any run: each run's number of value changes
+/// and the first [`MAX_VALUE_CHANGES`] of them.
+fn value_changes(
+    resolved: &[&EvidenceRun],
+    variables: &BTreeMap<String, u64>,
+    mask: Option<u64>,
+    summaries: &[RunSummary],
+) -> BTreeMap<String, Vec<RunValueChanges>> {
+    let named_of: BTreeMap<&str, &BTreeMap<u32, Vec<String>>> = summaries
+        .iter()
+        .map(|s| (s.id.as_str(), &s.named))
+        .collect();
+    let mut out: BTreeMap<String, Vec<RunValueChanges>> = BTreeMap::new();
+    for var in variables.keys() {
+        for run in resolved {
+            let Some(id) = watched_id(var, &run.watch, variables, mask) else {
+                continue;
+            };
+            let named = named_of.get(run.id.as_str());
+            let mut changes = 0u64;
+            let mut first = Vec::new();
+            let mut prev: Option<i64> = None;
+            for seg in &run.data.timeline {
+                let Some(&v) = seg.values.get(&id) else {
+                    continue;
+                };
+                if let Some(old) = prev
+                    && old != v
+                {
+                    changes += 1;
+                    if first.len() < MAX_VALUE_CHANGES {
+                        first.push(ValueChange {
+                            frame: seg.first,
+                            old,
+                            new: v,
+                            states: named
+                                .and_then(|m| m.get(&seg.state))
+                                .cloned()
+                                .unwrap_or_default(),
+                        });
+                    }
+                }
+                prev = Some(v);
+            }
+            out.entry(var.clone()).or_default().push(RunValueChanges {
+                run: run.id.clone(),
+                changes,
+                first,
+            });
+        }
+    }
+    out
 }
 
 // ── Runs ────────────────────────────────────────────────────────────────────
@@ -442,10 +529,10 @@ fn summarize_runs(
             },
             RunInput::Resolved(run) => {
                 let mut named: BTreeMap<u32, Vec<String>> =
-                    run.states.keys().map(|k| (*k, vec![])).collect();
+                    run.data.states.keys().map(|k| (*k, vec![])).collect();
                 let mut unevaluable = BTreeMap::new();
                 for s in &config.states {
-                    match matching_states(&s.when, &run.watch, &run.states, variables, mask) {
+                    match matching_states(&s.when, &run.watch, &run.data.states, variables, mask) {
                         Ok(ks) => {
                             for k in ks {
                                 named.entry(k).or_default().push(s.name.clone());
@@ -458,14 +545,14 @@ fn summarize_runs(
                 }
                 RunSummary {
                     id: run.id.clone(),
-                    path: run.path.display().to_string(),
+                    path: run.location.clone(),
                     unresolved: None,
                     truncated: run.truncated.clone(),
                     poked: !run.pokes.is_empty(),
                     bytes: run.bytes(),
                     frames: run.frames,
                     watch: run.watch.clone(),
-                    states: run.states.clone(),
+                    states: run.data.states.clone(),
                     named,
                     unevaluable,
                 }
@@ -495,6 +582,7 @@ fn build_blocks(code: &CodeMap) -> (Vec<Block>, BlockIndex) {
                     reached: false,
                     truncated_runs: Vec::new(),
                     stats: BTreeMap::new(),
+                    reason: None,
                 });
             }
         }
@@ -514,6 +602,7 @@ fn build_blocks(code: &CodeMap) -> (Vec<Block>, BlockIndex) {
                     reached: false,
                     truncated_runs: Vec::new(),
                     stats: BTreeMap::new(),
+                    reason: None,
                 });
             }
         }
@@ -545,9 +634,16 @@ fn apply_block_stats(
         blocks[b].reached = true;
         blocks[b].stats.insert(ANY_STATE.to_string(), stat);
     }
+    // A truncated run could have reached more only when it stopped before
+    // the run's end (or did not record where it stopped).
     let truncated_runs: Vec<String> = summaries
         .iter()
-        .filter(|s| s.resolved() && s.truncated.is_some())
+        .filter(|s| s.resolved())
+        .filter(|s| {
+            s.truncated
+                .as_ref()
+                .is_some_and(|t| t.frame.is_none_or(|f| f < s.frames))
+        })
         .map(|s| s.id.clone())
         .collect();
     for b in blocks.iter_mut().filter(|b| !b.reached) {
@@ -857,7 +953,7 @@ fn observe_coverage(
     };
     for run in resolved {
         let mut rows: Vec<(u32, u32, u64, u64)> = Vec::new();
-        for row in &run.coverage {
+        for row in &run.data.coverage {
             let here = FirstSeen {
                 frame: row.first,
                 run: run.id.clone(),
@@ -992,6 +1088,14 @@ fn trace_edges(
         }
     }
     let mut dispatch_seen: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); code_tables.len()];
+    let mut dispatch_ambiguous: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); code_tables.len()];
+    // (table, index, target, run, first frame) of edges from a reader.
+    let mut reader_hits: Vec<(usize, u32, u64, &str, u64)> = Vec::new();
+    // (table, target) entered from code that does not read the table.
+    let mut directly_entered: BTreeSet<(usize, u64)> = BTreeSet::new();
+    // Per table: run → (highest index, first frame it dispatched there).
+    let mut dispatch_runs: Vec<BTreeMap<String, (u32, u64)>> =
+        vec![BTreeMap::new(); code_tables.len()];
     let in_reader = |ti: usize, pc: u64| {
         code_tables[ti].readers.iter().any(|r| {
             func_index
@@ -1013,7 +1117,7 @@ fn trace_edges(
             })
     };
     for run in resolved {
-        for e in &run.edges {
+        for e in &run.data.edges {
             if let Some(&fi) = func_index.get(&e.to)
                 && !inside_routine(&functions[fi], e.from)
             {
@@ -1039,10 +1143,35 @@ fn trace_edges(
             if let Some(hits) = dispatch_targets.get(&e.to) {
                 for &(ti, i) in hits {
                     if in_reader(ti, e.from) {
-                        dispatch_seen[ti].insert(i);
+                        reader_hits.push((ti, i, e.to, run.id.as_str(), e.first));
+                    } else {
+                        // Entered by code that does not read the table: a
+                        // direct call to a routine that is also a table target.
+                        directly_entered.insert((ti, e.to));
                     }
                 }
             }
+        }
+    }
+    // An index is observed only when its target is unique in the table and
+    // the routine at that target is not also entered directly. Otherwise the
+    // entry cannot be told from padding or a direct call: an ambiguous index.
+    for (ti, i, target, run, frame) in reader_hits {
+        let repeats = dispatch_targets[&target]
+            .iter()
+            .filter(|(t, _)| *t == ti)
+            .count()
+            > 1;
+        if repeats || directly_entered.contains(&(ti, target)) {
+            dispatch_ambiguous[ti].insert(i);
+            continue;
+        }
+        dispatch_seen[ti].insert(i);
+        let cur = dispatch_runs[ti]
+            .entry(run.to_string())
+            .or_insert((i, frame));
+        if (i, std::cmp::Reverse(frame)) > (cur.0, std::cmp::Reverse(cur.1)) {
+            *cur = (i, frame);
         }
     }
     for (ri, m) in region_entries {
@@ -1055,12 +1184,23 @@ fn trace_edges(
     let dispatch = code_tables
         .iter()
         .zip(dispatch_seen)
-        .map(|(t, seen)| DispatchObservation {
+        .zip(dispatch_runs)
+        .zip(dispatch_ambiguous)
+        .map(|(((t, seen), runs), ambiguous)| DispatchObservation {
             address: t.address,
             name: t.name.clone(),
             count: t.targets.as_ref().map_or(0, |v| v.len() as u64),
             highest: seen.iter().next_back().copied(),
             observed: seen.into_iter().collect(),
+            ambiguous: ambiguous.into_iter().collect(),
+            per_run: runs
+                .into_iter()
+                .map(|(run, (highest, frame))| DispatchRun {
+                    run,
+                    highest,
+                    frame,
+                })
+                .collect(),
         })
         .collect();
     (routine_entries, dispatch)
@@ -1184,6 +1324,11 @@ fn build_routines(
             entered_from: entered_list(routine_entries.remove(&f.address).unwrap_or_default()),
             runs: run_set.len() as u32,
             poked_runs: run_set.iter().filter(|r| poked.contains(*r)).count() as u32,
+            role: None,
+            status: Status::Open,
+            llm_purpose: false,
+            reasons: Vec::new(),
+            unreached: false,
         });
     }
     routines

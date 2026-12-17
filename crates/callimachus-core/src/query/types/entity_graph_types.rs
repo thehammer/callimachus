@@ -1,3 +1,4 @@
+use crate::kb::snapshot::{EvidenceRecord, Status};
 use crate::types::{Edge, Entity, Location};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,44 @@ pub struct EntityFact {
     pub confidence: String,
     pub evidence: Vec<String>,
     pub notes: Option<String>,
+    /// The fact's status in the latest knowledge-base build (`None` when the
+    /// corpus has no build).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    /// The observations behind the status (counted and perturbed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<EvidenceRecord>,
+    /// Runs whose observations were set aside as perturbed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perturbed_runs: Vec<String>,
+}
+
+/// A claims-file claim anchored to an entity (latest knowledge-base build).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityClaim {
+    pub id: String,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    pub text: String,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<EvidenceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perturbed_runs: Vec<String>,
+}
+
+/// An LLM artifact of an entity (summary, purpose or contract): never a
+/// claim, always `inferred`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityLlmArtifact {
+    /// `summary`, `purpose` or `contract`.
+    pub kind: String,
+    pub text: String,
+    /// Always `inferred`.
+    pub status: Status,
 }
 
 /// A reference-corpus entity linked to an entity by address.
@@ -58,6 +97,15 @@ pub struct EntityOutput {
     /// Knowledge-base coverage of a function entity (latest build), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<serde_json::Value>,
+    /// Claims-file claims anchored to the entity, contradicted first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<EntityClaim>,
+    /// The entity's summary, purpose and contract, each `inferred`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_artifacts: Vec<EntityLlmArtifact>,
+    /// A function's routine status (`status`, `role`, `reasons`), latest build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_status: Option<serde_json::Value>,
 }
 
 impl std::ops::Deref for EntityOutput {
@@ -89,6 +137,11 @@ pub struct EntityEdgesOutput {
     pub entity_id: String,
     pub edges: Vec<Edge>,
     pub count: usize,
+    /// For a variable or table entity with a knowledge-base build: its static
+    /// readers and writers with the states they were observed in (or `never
+    /// observed running`), the variable's value changes, and claims about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<serde_json::Value>,
 }
 
 // ── entity_meet ──────────────────────────────────────────────────────────────

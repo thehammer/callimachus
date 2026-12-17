@@ -991,7 +991,7 @@ fn the_diff_line_counts_items_whose_status_changed() {
     ]);
     assert_eq!(
         report::diff_line(&second, Some(&first)),
-        "changed: routines 0, blocks 1, hidden 0"
+        "changed: routines 0, blocks 1, hidden 0, claims 0"
     );
 
     // r3 reaches a whole new routine, and some hidden code appears.
@@ -1002,7 +1002,7 @@ fn the_diff_line_counts_items_whose_status_changed() {
     ]);
     assert_eq!(
         report::diff_line(&third, Some(&second)),
-        "changed: routines 1, blocks 1, hidden 1"
+        "changed: routines 1, blocks 1, hidden 1, claims 0"
     );
 }
 
@@ -1013,7 +1013,7 @@ fn an_identical_rebuild_has_no_changes() {
     let b = w.join_specs(&[run("r1").executes(&[0x1000], 10)]);
     assert_eq!(
         report::diff_line(&b, Some(&a)),
-        "changed: routines 0, blocks 0, hidden 0"
+        "changed: routines 0, blocks 0, hidden 0, claims 0"
     );
 }
 
