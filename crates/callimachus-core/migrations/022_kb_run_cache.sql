@@ -8,6 +8,9 @@
 -- each build; a run that is registered but temporarily unresolved keeps its
 -- row.
 
+-- The table is only a cache: drop any earlier development shape of it.
+DROP TABLE IF EXISTS kb_run_cache;
+
 CREATE TABLE IF NOT EXISTS kb_run_cache (
     corpus_id TEXT NOT NULL,
     run_id    TEXT NOT NULL,
