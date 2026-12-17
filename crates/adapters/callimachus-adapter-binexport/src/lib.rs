@@ -3,6 +3,7 @@
 //! ports and RAM locations. See `docs/binary-export.md` for the format.
 
 pub mod bundle;
+pub mod code_map;
 pub mod content;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ use callimachus_llm::LlmProvider;
 
 use bundle::parse_address;
 pub use bundle::{Bundle, merge_platform_config};
+pub use code_map::code_map;
 
 /// Confidence for entities that come straight from the bundle.
 const BUNDLE_CONFIDENCE: f32 = 0.9;

@@ -32,6 +32,7 @@ fn migrations() -> Migrations<'static> {
             "../../migrations/018_drop_legacy_version_columns.sql"
         )),
         M::up(include_str!("../../migrations/019_chunk_language.sql")),
+        M::up(include_str!("../../migrations/020_knowledge_base.sql")),
     ])
 }
 

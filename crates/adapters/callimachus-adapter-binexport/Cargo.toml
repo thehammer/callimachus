@@ -12,6 +12,9 @@ callimachus-adapter-contract = { path = "../callimachus-adapter-contract" }
 callimachus-adapter-code = { path = "../callimachus-adapter-code" }
 regex = "1"
 callimachus-llm = { path = "../../callimachus-llm" }
+callimachus-core = { path = "../../callimachus-core" }
+sha2.workspace = true
+hex.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,7 +22,6 @@ async-trait.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-callimachus-core = { path = "../../callimachus-core" }
 tokio = { workspace = true }
 tempfile = "3"
 tree-sitter = "0.23"

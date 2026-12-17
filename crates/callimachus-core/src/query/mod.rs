@@ -1,4 +1,5 @@
 pub mod collection_service;
+pub mod kb_service;
 pub mod search;
 pub mod service;
 pub mod types;

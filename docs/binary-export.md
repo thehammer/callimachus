@@ -33,6 +33,24 @@ the bundle loaded by the chunk pass of the same invocation.
   ram.jsonl       {"address","name":"RAM_<6hex>","readers":[…],"writers":[…]}
 ```
 
+### Optional knowledge-base files and keys
+
+Newer exporters add these; older bundles lack them and still index. They are read only by
+`calli kb build` (see `knowledge-base.md`), never by the indexing passes.
+
+| Where | Key / file | Meaning |
+|---|---|---|
+| `manifest.json` | `cartridge.size` | total program image bytes |
+| `functions.jsonl` | `ranges` | inclusive body ranges `[["0x002534","0x0025ff"], ...]`; without it a routine spans `address..address+size-1` |
+| `tables.jsonl` | `targets` | code tables: the decoded entry targets in index order (duplicates kept, `null` for an undecodable entry); `null` for data tables |
+| `blocks.jsonl` | one basic block per line, sorted by `start` | `{"function":"0x002534","start":"0x002534","last":"0x002540","end":"0x002543","instructions":5,"succ":["0x002544","0x002560"],"indirect":false}`: `last` is the last instruction's address, `end` the last byte, `succ` the in-function successors; `indirect` is true when successors are unknown |
+| `fill.jsonl` | one run per line | `{"start":"0x07f000","end":"0x07ffff","byte":"0xff"}`: runs of at least 64 identical bytes outside functions |
+
+Table entry width for the knowledge base: `entry` `u32` → 4, `u16` → 2. For `branch` and
+`data` tables the width comes from a dossier `table` fact at the same address (`stride`, or
+the sum of its `record` field sizes) when one exists; otherwise it is unknown and the table's
+bytes are counted only through facts.
+
 Unknown manifest keys are ignored. A `format` other than 1 is refused with a clear error, as is
 a `kind` other than `binary-export`. A function with `decompile_ok: false` has no usable C;
 only its disassembly is indexed.
@@ -96,8 +114,11 @@ corpus config:
 
 ```json
 { "platform": {"id": "…", "profile_sha256": "…", "cpu": "…", "address_bits": 24},
-  "cartridge_sha256": "…", "address_mask": "0xffffff" }
+  "cartridge_sha256": "…", "address_mask": "0xffffff",
+  "counts": {"functions": 288, "decompile_failed": 11, "tables": 40, "ports": 12, "ram": 300} }
 ```
 
-`address_mask` is derived from `address_bits` unless already set; `cpu_spaces` and other keys are
-left alone. `corpus_overview` returns the `platform` record.
+`calli index` merges the manifest again before indexing, so a re-exported bundle updates the
+config. `address_mask` is derived from `address_bits` unless already set; `cpu_spaces` and other
+keys are left alone. `corpus_overview` returns the `platform` record, `routines`
+(`counts.functions`) and `routines_without_c` (`counts.decompile_failed`).

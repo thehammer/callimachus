@@ -48,6 +48,10 @@ enum Command {
     #[command(subcommand)]
     Facts(commands::facts::FactsCommand),
 
+    /// Evidence-backed knowledge base: runs, coverage build, report (see docs/knowledge-base.md).
+    #[command(subcommand)]
+    Kb(commands::kb::KbCommand),
+
     /// Manage collections (add, list, status, add-member, remove-member, remove).
     Collection {
         #[command(subcommand)]
@@ -533,6 +537,11 @@ async fn main() -> Result<()> {
         Command::Facts(sub) => {
             let db = open_db(&db_path)?;
             commands::facts::run(sub, db)
+        }
+
+        Command::Kb(sub) => {
+            let db = open_db(&db_path)?;
+            commands::kb::run(sub, db)
         }
 
         Command::Collection { sub } => {

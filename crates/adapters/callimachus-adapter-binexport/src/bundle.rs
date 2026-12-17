@@ -22,9 +22,12 @@ pub struct Platform {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Cartridge {
+pub struct Cartridge {
     #[serde(default)]
-    sha256: Option<String>,
+    pub sha256: Option<String>,
+    /// Total program image bytes (optional).
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,7 +37,7 @@ pub struct Manifest {
     #[serde(default)]
     pub platform: Option<Platform>,
     #[serde(default)]
-    cartridge: Option<Cartridge>,
+    pub cartridge: Option<Cartridge>,
     /// Row counts the exporter claims per jsonl file (`functions`, `tables`,
     /// `ports`, `ram`). Absent keys are not cross-checked.
     #[serde(default)]
@@ -55,6 +58,9 @@ pub struct FunctionRecord {
     pub decompile_ok: bool,
     #[serde(default)]
     pub discovered_by: Vec<String>,
+    /// Inclusive body ranges `[["0x002534","0x0025ff"], ...]` (optional).
+    #[serde(default)]
+    pub ranges: Option<Vec<[String; 2]>>,
 }
 
 fn default_true() -> bool {
@@ -73,6 +79,10 @@ pub struct TableRecord {
     pub count: Option<u64>,
     #[serde(default)]
     pub readers: Vec<String>,
+    /// Code tables: decoded entry targets in index order (`null` for an
+    /// undecodable entry). `None` for data tables and older bundles.
+    #[serde(default)]
+    pub targets: Option<Vec<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -362,7 +372,7 @@ fn accesses<'a, T>(
 
 /// Merge the bundle's platform record into a corpus config object.
 ///
-/// Sets `platform` and `cartridge_sha256` from the manifest, and
+/// Sets `platform`, `cartridge_sha256` and `counts` from the manifest, and
 /// `address_mask` (derived from `address_bits`) unless already present.
 /// `cpu_spaces` and other keys are left alone.
 pub fn merge_platform_config(config: &mut Value, bundle: &Path) -> Result<()> {
@@ -393,6 +403,10 @@ pub fn merge_platform_config(config: &mut Value, bundle: &Path) -> Result<()> {
     }
     if let Some(sha) = manifest.cartridge.and_then(|c| c.sha256) {
         obj.insert("cartridge_sha256".into(), Value::String(sha));
+    }
+    if !manifest.counts.is_empty() {
+        let counts: std::collections::BTreeMap<_, _> = manifest.counts.into_iter().collect();
+        obj.insert("counts".into(), json!(counts));
     }
     Ok(())
 }

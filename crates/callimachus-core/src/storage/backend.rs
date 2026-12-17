@@ -12,6 +12,7 @@ use crate::storage::ancestry::AncestryReader;
 use crate::storage::edge_store::EdgeDirection;
 use crate::storage::embedding_store::StoredEmbedding;
 use crate::storage::fts::FtsResult;
+use crate::storage::kb_store::KbSnapshotRow;
 use crate::storage::pruning::PruneStats;
 use crate::storage::run_log::{PassStats, RunRecord};
 use crate::types::pass::RunStatus;
@@ -637,4 +638,20 @@ pub trait StorageBackend: Send + Sync {
 
     /// Return the current schema migration version (SQLite `user_version` pragma).
     fn schema_version(&self) -> Result<u64>;
+
+    // ── Knowledge base ────────────────────────────────────────────────────────
+
+    /// Register an evidence run folder. The same id with the same path is a
+    /// no-op; the same id with a different path is an error.
+    fn kb_run_add(&self, corpus_id: &str, run_id: &str, path: &str) -> Result<()>;
+    /// Registered runs `(run id, path)`, sorted by run id.
+    fn kb_run_list(&self, corpus_id: &str) -> Result<Vec<(String, String)>>;
+    /// Unregister a run. `true` when one was removed.
+    fn kb_run_remove(&self, corpus_id: &str, run_id: &str) -> Result<bool>;
+    /// Store a build snapshot as the newest; only the latest two are kept.
+    fn kb_snapshot_put(&self, corpus_id: &str, input_digest: &str, body: &str) -> Result<i64>;
+    /// Stored snapshots, newest first (at most `limit`).
+    fn kb_snapshot_latest(&self, corpus_id: &str, limit: usize) -> Result<Vec<KbSnapshotRow>>;
+    /// The newest snapshot's `(seq, input digest)`, without its body.
+    fn kb_snapshot_head(&self, corpus_id: &str) -> Result<Option<(i64, String)>>;
 }

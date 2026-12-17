@@ -1,0 +1,302 @@
+# Knowledge base: evidence runs and coverage
+
+For a decompiled program (a [binary-export](binary-export.md) corpus), the knowledge base says
+**what we know, how we know it, and what we have not checked**. This page covers the first
+part: **evidence runs** and the **coverage join**. An evidence run records what the program
+actually executed under an emulator; Callimachus joins the runs with the static code map and
+the imported [facts](facts.md) and reports, per routine and per **basic block**, what was
+reached and what is static-only.
+
+Coverage is per block, not only per routine: a routine can run on every frame of every run
+while one of its branches never executes. Routines in **player-facing** subsystems list their
+static-only blocks in the report.
+
+Callimachus never runs an emulator. A separate capture tool writes one folder per run;
+Callimachus **ingests** those folders. Nothing here calls an LLM or makes a network call.
+
+```bash
+calli kb runs add prog runs/w-items-run runs/boot-run
+calli kb build prog --config kb.json
+calli kb report prog
+calli kb show prog blocks.static-only --player-facing
+calli kb seeds prog --out seeds.json
+```
+
+## Evidence run format 1
+
+One folder per run. Every file is ASCII with LF line endings. Addresses are lowercase `0x`
+plus six hex digits (eight above 24 bits). **Frames count from power-on**: frame 1 is the
+first emulated frame.
+
+`run.json`:
+
+```json
+{
+  "format": 1,
+  "kind": "coverage-run",
+  "id": "w-items-run",
+  "system": "toy16",
+  "cpu": "toycpu",
+  "cartridge": {"sha256": "<64 hex>"},
+  "tools": {"emulator": "emu 1.0", "driver": "toy", "capture": "capture 0.1.0"},
+  "source": {"mode": "power-on|script|scenario",
+             "script": {"name": "x.json", "sha256": "..."},
+             "scenario": {"id": "w-items", "sha256": "...", "start_point": "stage-start", "start_frame": 900}},
+  "frames": 21000,
+  "code_range": ["0x000000", "0x3fffff"],
+  "min_pc": "0x000200",
+  "watch": [{"id": "var.flow", "address": "0xff0010", "size": 1, "state": true},
+            {"id": "input", "address": null, "size": 1, "state": false}],
+  "pokes": [{"address": "0xff0200", "size": 2, "value": "0x1234", "first": 901, "last": 1500,
+             "source": "script|invincible", "variables": ["var.dead"]}],
+  "truncated": null,
+  "files": {"coverage.jsonl": {"sha256": "...", "bytes": 123}, "edges.jsonl": {...},
+            "states.jsonl": {...}, "timeline.jsonl": {...}}
+}
+```
+
+- `source.script` and `source.scenario` may be `null`. `tools`, `source` and `min_pc` are
+  recorded by the capture tool but not used by the join.
+- `truncated` is `null` or `{"frame": F, "reason": "max-pcs|max-edges|max-segments"}`. A
+  truncated run's recorded observations are still true; only absence in it means less.
+- `files` must list the four data files below and may list more (a golden trace); every
+  listed file's hash is verified, extra names are otherwise ignored.
+- `input` is a pseudo-variable: the mask of buttons held during the frame, bit i for
+  `up down left right a b c start`.
+- A run with `pokes` is **poked**: something wrote memory during it. The report counts poked
+  runs separately.
+
+The data files (`.jsonl` keys in the order shown):
+
+| File | Line | Meaning |
+|---|---|---|
+| `states.jsonl` | `{"state":K,"values":{"var.flow":4}}` | a state is the tuple of the `state: true` watched values |
+| `timeline.jsonl` | `{"first":F,"last":L,"state":K,"values":{...every watched id...}}` | contiguous segments; a new one starts when any watched value changes |
+| `coverage.jsonl` | `{"pc":"0x002158","state":K,"frames":n,"first":F,"last":L}` | `pc` is an executed instruction's address; `frames` is the number of frames in state K in which it executed |
+| `edges.jsonl` | `{"from":"0x00215c","to":"0x002534","first":F}` | distinct pairs of consecutively executed instructions (so sequential pairs too); across an interrupt, `from` is the interrupted instruction |
+
+### Verification
+
+At build time every registered run is read and verified. A run that fails is **unresolved**,
+is excluded from every count, and is listed with its reason:
+
+| Reason | When |
+|---|---|
+| `missing: <file>` | the folder, `run.json`, or a listed file (or one of the four data files) is absent |
+| `unsupported format N` / `unsupported kind "K"` | `format` is not 1 / `kind` is not `coverage-run` |
+| `cartridge differs` | `cartridge.sha256` differs from the corpus config's `cartridge_sha256` (or the corpus has none) |
+| `hash mismatch: <file>` | a listed file's sha256 or byte size differs from `files` |
+| `malformed: <file>:<line>` | a data line does not parse (`malformed: run.json: …` for the run file) |
+| `id differs: run.json says "X"` | the folder's run id changed since it was registered |
+
+## Config (format 1)
+
+A local JSON file passed to `calli kb build --config`:
+
+```json
+{"format": 1,
+ "player_facing_topics": ["weapons", "pickups", "lives", "movement"],
+ "program_spaces": ["rom"],
+ "states": [
+   {"name": "play", "when": {"var": "var.flow", "eq": 4}},
+   {"name": "respawn-pre-roll", "when": {"all": [{"var": "var.flow", "eq": 4}, {"var": "var.dead", "ne": 0}]}}
+ ]}
+```
+
+- `player_facing_topics`: routines with any of these topics are player-facing.
+- `program_spaces` (optional, default `["rom"]`): fact address spaces that lie in the program
+  image, for the byte classes below.
+- `states`: named states. `any` is reserved (observed in any state); names must be unique.
+- Unknown top-level keys are ignored (later formats add some).
+
+Validation errors name the config file, the JSON path and the reason, and stop the build:
+`kb.json: $.states[1].when.all[1].var: `var.deaf` is not a variable fact`.
+
+### Conditions
+
+- composites: `{"all":[c...]}`, `{"any":[c...]}`, `{"not":c}` (each the only key);
+- leaves: `{"var": ID, OP: V}` with exactly one `OP`: `eq ne lt le gt ge` (integer), `in`
+  (list of integers), `bits_set` / `bits_clear` (integer mask: all mask bits set / all clear);
+  `{"var":"input","held":"b"}` tests one button. Integers may be written `"0x…"`.
+
+`ID` is the fact id of a `variable` fact. It resolves through the fact's `data.address`
+(masked with the corpus `address_mask`) to the run's `watch` entry with the same masked
+address, or to the `input` entry. Conditions are evaluated per run **state** K against the
+values in `states.jsonl`, so the variable must be watched with `state: true`. A run that does
+not watch a variable a condition needs (or watches it only outside the state) **cannot
+evaluate** it: the run contributes nothing to that named state, and the run list says why
+(`does not watch var.dead`, `watches var.dead but not as part of the state`).
+
+## The coverage join
+
+`calli kb build <corpus> --config FILE` loads the code map from the bundle, the current facts,
+the static graph (`reads`, `writes`, `uses_table` edges), the config and every registered run,
+and computes a snapshot. Everything is deterministic: sorted collections, no timestamps.
+"First `(run, frame)`" is the earliest frame, ties broken by run id.
+
+### Blocks
+
+- A block is **reached** when its `start` pc executed in at least one resolved run; otherwise
+  it is **static-only**.
+- Without `blocks.jsonl`, each routine counts as one block spanning its ranges, and the report
+  says `blocks: not in bundle`.
+- A pc inside a block other than its start, in a block whose start never executed, is an
+  **entered mid-block** review item: block, the earliest such pc, its run and first frame.
+- Per block, for `any` and each named state: number of runs, total frames, first `(run, frame)`.
+
+### Routines
+
+- **Reached** if any of its blocks is reached; **static-only** otherwise. **Unreached** is 0
+  in this version.
+- Whether it has C (`decompile_ok`).
+- **Entered from**: edges into its entry address from outside the routine (its ranges and
+  blocks), up to 8, earliest first.
+- Runs that executed any of its blocks, and how many of those were poked.
+
+### Hidden code
+
+- Executed pcs inside the run's `code_range` that lie in no block (with pseudo-blocks: in no
+  routine's range) are grouped into **regions**: sorted pcs, a new region when the gap to the
+  previous pc exceeds `0x20` bytes.
+- Each region records its lowest pc, pc count, runs, first `(run, frame)`, **entered from** (the
+  `from` of edges whose `to` lies in the region and whose `from` does not; up to 8, earliest
+  first) and **where**: `inside routine X's range, not in its blocks`, or `outside every
+  routine`.
+- Its **seed** address is the `to` of the earliest entering edge, else its lowest pc.
+- Pcs outside `code_range` are listed separately as **executed outside the program image**.
+
+### Dispatch observations
+
+For each code table (`code-pointers`, `code-offsets`, `branch`) with `targets`, index i is
+**observed** when an edge `from -> targets[i]` exists whose `from` lies in a routine listed in
+the table's `readers`. The snapshot keeps the observed indices and the highest one.
+
+### Topics
+
+A routine belongs to topic T:
+
+- **by fact** when a fact with topic T is anchored to its entity;
+- **by edge** when it has a `writes` edge to a variable, or a `uses_table` edge to a table,
+  whose anchored fact has topic T.
+
+It is **player-facing** when any of its topics is in `player_facing_topics`. The basis
+(`fact` wins over `edge`) is kept for display.
+
+### Bytes
+
+Every byte in `[0, size)` (`size` = manifest `cartridge.size`) gets exactly one class, by
+precedence:
+
+1. `code`: block bytes (without blocks, routine ranges);
+2. `data table`: bundle tables of known size (count × width), and dossier `table` facts in a
+   program space with `count` × width (`stride`, or the sum of `record` field `size`s or
+   `u8/u16/u32` types);
+3. `asset`: facts of kind `asset` in a program space whose `data` has `start`/`end` or
+   `address`/`size`;
+4. `fill`: `fill.jsonl`;
+5. `unclassified`: everything else.
+
+`unreached` is 0 in this version and reported as 0. Code bytes are reached or static-only;
+table, asset and fill bytes are `inferred`. A byte claimed by two classes is an **overlap**
+review item naming both claimants and the range. An executed pc inside table, asset or fill
+bytes (after precedence) is a **conflict**, "executed inside data". Without `cartridge.size`
+the report says `ROM size unknown` and prints absolute byte counts only.
+
+Percentages have one decimal and are computed with integer arithmetic, rounding half up, so
+they never differ between machines.
+
+### Named states
+
+Each run state K maps to the named states its values satisfy (see Conditions).
+
+### Input digest
+
+The build id is the first 12 hex digits of a sha256 over: the bundle's `manifest.json`,
+`blocks.jsonl`, `functions.jsonl`, `tables.jsonl` and `fill.jsonl` bytes; each resolved run's
+id and file hashes, sorted by id (unresolved runs by id and reason); the canonical JSON of the
+current non-retracted facts, sorted by id; and the config file bytes.
+
+### Storage
+
+`kb_runs` (corpus, run id, absolute path) and `kb_snapshots` (corpus, sequence, input digest,
+JSON body; the latest two per corpus are kept). A build whose result equals the latest stored
+snapshot stores nothing.
+
+## The report
+
+`calli kb report <corpus> [--json] [--topic T]`:
+
+```
+prog knowledge base, build 3f2a9c41d0e7
+routines 288 known (241 reached, 47 static-only, 0 unreached; 11 without C); blocks 5210 (4012 reached, 1198 static-only); hidden 3
+ROM 524,288 bytes: code 4.1%, data tables 18.0%, assets 61.2%, fill 9.4%, unreached 0.0%, unclassified 7.3%
+runs 52 (49 resolved, 3 unresolved, 1 truncated, 6 poked)
+
+topic         routines  reached  static-only  blocks  reached  static-only  player-facing
+weapons             12       11            1     310      260           50  yes
+
+player-facing static-only blocks: 37 in 9 routines
+  0x002534 weapon [weapons by fact]: 0x002560-0x00257f, 0x0025a0-0x0025b3
+
+hidden code: 3 regions
+  0x00a120 (14 instructions) outside every routine; first run w-items-run frame 1204; entered from 0x0021a8
+conflicts and review items: 4  (executed inside data 1, overlaps 2, entered mid-block 1)
+unresolved runs: old-run: cartridge differs
+change since last build: routines reached +2, blocks reached +31, hidden -1, unclassified -0.4%
+evidence 1.2 GB of 5 GB per cartridge; runs over 100 MB: none
+```
+
+- Adjacent static-only blocks are shown as one range. Long sections show 20 lines and point to
+  `kb show`.
+- `--topic T` restricts the routine and block counts, the topic table and the player-facing
+  section to routines of topic T.
+- "change since last build" compares with the previous stored snapshot (`none (first build)`
+  for the first).
+- The evidence line sums the listed file sizes of resolved runs.
+- `--json` gives the same content; every count with an expansion is
+  `{"count": N, "expand": "<key>"}`.
+
+The same build always gives the same bytes.
+
+## Commands
+
+```
+calli kb runs add <corpus> <dir>...     register run folders (absolute path + id from run.json);
+                                        the same id with a different path is refused
+calli kb runs list <corpus>
+calli kb runs remove <corpus> <id>
+calli kb build <corpus> --config FILE   compute and store the snapshot; prints the headline and
+                                        `changed: routines N, blocks N, hidden N`
+calli kb report <corpus> [--json] [--topic T]
+calli kb show <corpus> <key> [--topic T] [--player-facing] [--json] [--limit N]
+calli kb seeds <corpus> --out FILE
+```
+
+The diff line counts items whose status changed since the previous snapshot: routines and
+blocks whose reached / static-only status differs (or that appeared or disappeared), and hidden
+regions that appeared or disappeared. The first build prints `changed: first build`.
+
+`kb show` keys:
+
+| Key | Items |
+|---|---|
+| `routines.reached`, `routines.static-only`, `routines.without-c` | routines (`--topic`, `--player-facing` filter) |
+| `blocks.static-only` | static-only blocks with their routine (`--topic`, `--player-facing`) |
+| `hidden`, `outside-image`, `mid-block` | hidden regions, pcs outside the image, mid-block entries |
+| `overlaps`, `executed-in-data` | byte-class review items |
+| `bytes.<class>` | ranges of `code`, `data-table`, `asset`, `fill`, `unreached`, `unclassified`, largest first |
+| `runs`, `runs.unresolved`, `runs.poked` | registered runs |
+
+`kb seeds` writes the hidden-code regions as a seeds file for the decompiler, and writes
+nothing (saying so) when there is no hidden code:
+
+```json
+{"format":1,"kind":"code-seeds","seeds":[{"address":"0x00a120","reason":"executed in run w-items-run frame 1204, entered from 0x0021a8"}]}
+```
+
+## MCP tools
+
+See [mcp-tools.md](mcp-tools.md): `coverage` (the report JSON or one expansion),
+`code_by_state` (routines observed in a named state or an inline condition, optionally only
+those touching an entity), the `coverage` object on function entities from `entity`, and the
+`routines` / `routines_without_c` / `platform` fields of `corpus_overview`.

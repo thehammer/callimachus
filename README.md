@@ -280,6 +280,14 @@ calli inspect entity <id> <name>  Entity with its anchored facts, tagged (inferr
 #   layout facts: register-style bases (in_*, unaff_*, extraout_*) need data.functions
 #   confidence: confirmed=1.0, inferred=0.6, unknown=0.3 (see docs/facts.md)
 
+# Knowledge base (see docs/knowledge-base.md)
+calli kb runs add <id> <dir>...     Register evidence-run folders (see docs/knowledge-base.md)
+calli kb runs list|remove <id> ...  List or unregister runs
+calli kb build <id> --config FILE   Join code map, facts and runs into a coverage snapshot (no LLM)
+calli kb report <id> [--json] [--topic T]   Coverage report of the latest build
+calli kb show <id> <key> [--topic T] [--player-facing] [--json] [--limit N]   Expand one count
+calli kb seeds <id> --out FILE      Write hidden-code regions as decompiler seeds
+
 # Cross-corpus
 calli link candidates <a> <b>       Suggest entity links between two corpora
 calli link addresses <collection>   Link game entities to reference-corpus entities by address
