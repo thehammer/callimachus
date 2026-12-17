@@ -9,7 +9,7 @@ pub struct ToolDesc {
     pub input_schema: Value,
 }
 
-/// All 27 Callimachus tools (22 corpus-scoped + 5 collection-scoped).
+/// All Callimachus tools (corpus-scoped and collection-scoped).
 pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
     vec![
         ToolDesc {
@@ -23,7 +23,7 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "corpus_overview",
-            description: "Get an overview of a corpus including top entities and a summary if available.",
+            description: "Get an overview of a corpus including top entities and a summary if available. Binary-export corpora also report `routines`, `routines_without_c` and the `platform` record.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -60,7 +60,7 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
         },
         ToolDesc {
             name: "entity",
-            description: "Look up an entity by name or ID. Returns full entity details including aliases and locations.",
+            description: "Look up an entity by name or ID. Returns full entity details including aliases and locations. Function entities of a corpus with a knowledge-base build carry a `coverage` object (reached or static-only, blocks, states, entered from, topics).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -377,6 +377,36 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
                     "corpus_id": { "type": "string", "description": "The corpus identifier." }
                 },
                 "required": ["corpus_id"]
+            }),
+        },
+        ToolDesc {
+            name: "coverage",
+            description: "Knowledge-base coverage of a binary-export corpus from its latest `calli kb build`: routines and basic blocks reached or static-only in evidence runs, hidden code, byte classes, runs and review items. Without `expand`, returns the report; every count carries an `expand` key that returns its items (see docs/knowledge-base.md).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "corpus_id": { "type": "string" },
+                    "expand": { "type": "string", "description": "Expansion key: routines.reached, routines.static-only, routines.without-c, blocks.static-only, hidden, outside-image, mid-block, overlaps, executed-in-data, bytes.<class> (code, data-table, asset, fill, unreached, unclassified), runs, runs.unresolved, runs.poked." },
+                    "topic": { "type": "string", "description": "Only routines (and their blocks) of this topic." },
+                    "player_facing": { "type": "boolean", "description": "Only routines in player-facing topics (with expand)." },
+                    "limit": { "type": "integer", "description": "Max items in an expansion." }
+                },
+                "required": ["corpus_id"]
+            }),
+        },
+        ToolDesc {
+            name: "code_by_state",
+            description: "Routines (and their blocks) observed executing in a program state, from the latest knowledge-base build: a named state from the build config, or an inline condition such as {\"var\":\"var.flow\",\"eq\":4}. Each routine has runs, frames and its first (run, frame). With `touches`, only routines with a static reads/writes/uses_table edge to that entity, plus `not_observed` for the ones among them never seen in the state. Runs that cannot evaluate the state are listed with the reason.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "corpus_id": { "type": "string" },
+                    "state": { "description": "A named state (string, or \"any\") or a condition object (all/any/not, var with eq ne lt le gt ge in bits_set bits_clear, input held)." },
+                    "topic": { "type": "string" },
+                    "touches": { "type": "string", "description": "Entity name, id or alias (a port, a variable, a fact id)." },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["corpus_id", "state"]
             }),
         },
         ToolDesc {

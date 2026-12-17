@@ -589,6 +589,29 @@ impl StorageBackend for PostgresBackend {
         Err(unimplemented())
     }
 
+    fn kb_run_add(&self, _corpus_id: &str, _run_id: &str, _path: &str) -> Result<()> {
+        Err(unimplemented())
+    }
+    fn kb_run_list(&self, _corpus_id: &str) -> Result<Vec<(String, String)>> {
+        Err(unimplemented())
+    }
+    fn kb_run_remove(&self, _corpus_id: &str, _run_id: &str) -> Result<bool> {
+        Err(unimplemented())
+    }
+    fn kb_snapshot_put(&self, _corpus_id: &str, _input_digest: &str, _body: &str) -> Result<i64> {
+        Err(unimplemented())
+    }
+    fn kb_snapshot_latest(
+        &self,
+        _corpus_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<crate::storage::KbSnapshotRow>> {
+        Err(unimplemented())
+    }
+    fn kb_snapshot_head(&self, _corpus_id: &str) -> Result<Option<(i64, String)>> {
+        Err(unimplemented())
+    }
+
     // ── Backfill history writes ───────────────────────────────────────────────
 
     fn chunk_history_insert(

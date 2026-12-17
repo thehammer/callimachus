@@ -33,6 +33,7 @@ fn migrations() -> Migrations<'static> {
         )),
         M::up(include_str!("../../migrations/019_chunk_language.sql")),
         M::up(include_str!("../../migrations/020_grounding_hash.sql")),
+        M::up(include_str!("../../migrations/021_knowledge_base.sql")),
     ])
 }
 
@@ -93,5 +94,17 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM corpora", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn schema_19_store_upgrades_through_020_and_021() {
+        // Migrations are forward-only: there are no down steps.
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 19).unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

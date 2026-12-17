@@ -1,0 +1,35 @@
+use serde::{Deserialize, Serialize};
+
+// ── coverage ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoverageInput {
+    pub corpus_id: String,
+    /// An expansion key (`routines.static-only`, `hidden`, `bytes.fill`, ...).
+    /// Without it the tool returns the report JSON.
+    #[serde(default)]
+    pub expand: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub player_facing: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+// ── code_by_state ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeByStateInput {
+    pub corpus_id: String,
+    /// A named state (string) or an inline condition object.
+    pub state: serde_json::Value,
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// An entity (name, id or alias): only routines with a static `reads`,
+    /// `writes` or `uses_table` edge to it.
+    #[serde(default)]
+    pub touches: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}

@@ -12,6 +12,7 @@ pub const PIPELINE_VERSION: u32 = 4;
 pub mod corrections;
 pub mod error;
 pub mod indexing;
+pub mod kb;
 pub mod query;
 pub mod storage;
 pub mod types;

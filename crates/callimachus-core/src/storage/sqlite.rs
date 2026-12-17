@@ -21,6 +21,7 @@ use crate::storage::{
     block_store, chunk_store, collection_store, contract_store, corpus_store, correction_store,
     db::Database,
     edge_store, embedding_store, entity_store, fts, history,
+    kb_store::{self, KbSnapshotRow},
     pruning::PruneStats,
     purpose_store, run_log, sqlite_graph, summary_store, theme_store,
 };
@@ -1223,6 +1224,30 @@ impl StorageBackend for SqliteBackend {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
         Ok(v as u64)
+    }
+
+    fn kb_run_add(&self, corpus_id: &str, run_id: &str, path: &str) -> Result<()> {
+        kb_store::run_add(&db!(self), corpus_id, run_id, path)
+    }
+
+    fn kb_run_list(&self, corpus_id: &str) -> Result<Vec<(String, String)>> {
+        kb_store::run_list(&db!(self), corpus_id)
+    }
+
+    fn kb_run_remove(&self, corpus_id: &str, run_id: &str) -> Result<bool> {
+        kb_store::run_remove(&db!(self), corpus_id, run_id)
+    }
+
+    fn kb_snapshot_put(&self, corpus_id: &str, input_digest: &str, body: &str) -> Result<i64> {
+        kb_store::snapshot_put(&db!(self), corpus_id, input_digest, body)
+    }
+
+    fn kb_snapshot_latest(&self, corpus_id: &str, limit: usize) -> Result<Vec<KbSnapshotRow>> {
+        kb_store::snapshot_latest(&db!(self), corpus_id, limit)
+    }
+
+    fn kb_snapshot_head(&self, corpus_id: &str) -> Result<Option<(i64, String)>> {
+        kb_store::snapshot_head(&db!(self), corpus_id)
     }
 
     // ── Backfill history writes ───────────────────────────────────────────────

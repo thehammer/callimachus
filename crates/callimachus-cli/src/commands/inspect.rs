@@ -314,6 +314,75 @@ pub fn entity_text(out: &EntityOutput) -> String {
             v.summary.as_deref().unwrap_or("")
         ));
     }
+    if let Some(c) = &out.coverage {
+        s.push_str(&coverage_text(c));
+    }
+    s
+}
+
+/// The short `coverage:` section of a function entity.
+fn coverage_text(c: &serde_json::Value) -> String {
+    let str_of = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let blocks = c["blocks"].as_array().cloned().unwrap_or_default();
+    let reached = blocks.iter().filter(|b| b["status"] == "reached").count();
+    let mut s = format!(
+        "coverage: {}; blocks {reached}/{} reached; runs {} ({} poked)\n",
+        str_of(&c["status"]),
+        blocks.len(),
+        c["runs"],
+        c["poked_runs"]
+    );
+    let static_only: Vec<String> = blocks
+        .iter()
+        .filter(|b| b["status"] != "reached")
+        .map(|b| format!("{}-{}", str_of(&b["start"]), str_of(&b["end"])))
+        .collect();
+    if !static_only.is_empty() {
+        s.push_str(&format!(
+            "  static-only blocks: {}\n",
+            static_only.join(", ")
+        ));
+    }
+    let states: Vec<String> = c["states"]
+        .as_array()
+        .map(|a| a.iter().map(str_of).collect())
+        .unwrap_or_default();
+    if !states.is_empty() {
+        s.push_str(&format!("  states: {}\n", states.join(", ")));
+    }
+    if !c["first"].is_null() {
+        s.push_str(&format!(
+            "  first: run {} frame {}\n",
+            str_of(&c["first"]["run"]),
+            c["first"]["frame"]
+        ));
+    }
+    let from: Vec<String> = c["entered_from"]
+        .as_array()
+        .map(|a| a.iter().map(|e| str_of(&e["from"])).collect())
+        .unwrap_or_default();
+    if !from.is_empty() {
+        s.push_str(&format!("  entered from: {}\n", from.join(", ")));
+    }
+    let topics: Vec<String> = c["topics"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|t| format!("{} by {}", str_of(&t["topic"]), str_of(&t["basis"])))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !topics.is_empty() {
+        s.push_str(&format!(
+            "  topics: {}{}\n",
+            topics.join(", "),
+            if c["player_facing"] == true {
+                " (player-facing)"
+            } else {
+                ""
+            }
+        ));
+    }
     s
 }
 
@@ -529,6 +598,7 @@ mod tests {
             facts: vec![fact("a", "inferred"), fact("b", "confirmed")],
             reference: vec![],
             variants: vec![],
+            coverage: None,
         };
         let text = entity_text(&out);
         assert!(text.contains("fact: a [field] (inferred)  x"), "{text}");

@@ -40,6 +40,9 @@ pub async fn run(
             ))
         })?;
 
+    // Re-merge the bundle manifest (platform, counts) into the corpus config.
+    let corpus = refresh_binexport_config(db.as_ref(), corpus)?;
+
     // Build LLM provider.
     let provider_config = resolve_provider(provider_override, config)?;
     let profile = EstimateProfile::for_provider(&provider_config, config, concurrency);
@@ -363,6 +366,28 @@ fn pass_rank(pass: &Pass) -> u8 {
         Pass::Theme => 8,
         Pass::Embed => 9,
     }
+}
+
+/// For binary-export corpora, merge the bundle manifest (platform, program
+/// hash, counts) into the stored corpus config again, so re-indexing picks up
+/// a re-exported bundle. Other corpora are returned unchanged.
+fn refresh_binexport_config(
+    db: &dyn StorageBackend,
+    mut corpus: callimachus_core::types::Corpus,
+) -> Result<callimachus_core::types::Corpus> {
+    if corpus.kind != "binary-export" {
+        return Ok(corpus);
+    }
+    let mut config = corpus.config.clone();
+    callimachus_adapter_binexport::merge_platform_config(
+        &mut config,
+        std::path::Path::new(&corpus.source),
+    )?;
+    if config != corpus.config {
+        db.corpus_set_config(&corpus.id, &config)?;
+        corpus.config = config;
+    }
+    Ok(corpus)
 }
 
 #[cfg(test)]

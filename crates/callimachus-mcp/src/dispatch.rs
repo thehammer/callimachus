@@ -1,12 +1,13 @@
 use callimachus_core::corrections::types::CorrectionKind;
 use callimachus_core::query::{
-    ChapterSummaryInput, CharacterProfileInput, CollectionEntityMeetInput,
+    ChapterSummaryInput, CharacterProfileInput, CodeByStateInput, CollectionEntityMeetInput,
     CollectionEntityResolveInput, CollectionListInput, CollectionOverviewInput,
     CollectionSearchInput, CollectionService, CorpusListInput, CorpusOverviewInput,
-    CorpusThemesInput, EntitiesWithoutTestsInput, EntityContractsInput, EntityEdgesInput,
-    EntityInput, EntityMeetInput, EntitySearchByAbstractKindInput, ExplainComponentInput,
-    FindInconsistenciesInput, FindSceneInput, FindUnreachableInput, ListAbstractKindsInput,
-    ListFactsInput, QueryService, ReadInput, RelatedInput, SearchInput, SummarizeInput,
+    CorpusThemesInput, CoverageInput, EntitiesWithoutTestsInput, EntityContractsInput,
+    EntityEdgesInput, EntityInput, EntityMeetInput, EntitySearchByAbstractKindInput,
+    ExplainComponentInput, FindInconsistenciesInput, FindSceneInput, FindUnreachableInput,
+    ListAbstractKindsInput, ListFactsInput, QueryService, ReadInput, RelatedInput, SearchInput,
+    SummarizeInput,
 };
 use callimachus_core::storage::StorageBackend;
 use serde_json::Value;
@@ -189,6 +190,14 @@ pub async fn dispatch(
             serde_json::to_value(qs.list_abstract_kinds(input)).unwrap_or_else(err_json)
         }
         // ── Scholia tools ───────────────────────────────────────────────────
+        "coverage" => match serde_json::from_value::<CoverageInput>(args) {
+            Ok(input) => serde_json::to_value(qs.coverage(input)).unwrap_or_else(err_json),
+            Err(e) => invalid_input(e),
+        },
+        "code_by_state" => match serde_json::from_value::<CodeByStateInput>(args) {
+            Ok(input) => serde_json::to_value(qs.code_by_state(input)).unwrap_or_else(err_json),
+            Err(e) => invalid_input(e),
+        },
         "list_facts" => match serde_json::from_value::<ListFactsInput>(args) {
             Ok(input) => serde_json::to_value(qs.list_facts(input)).unwrap_or_else(err_json),
             Err(e) => invalid_input(e),

@@ -55,6 +55,9 @@ pub struct EntityOutput {
     pub reference: Vec<EntityReference>,
     #[serde(default)]
     pub variants: Vec<EntityVariant>,
+    /// Knowledge-base coverage of a function entity (latest build), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<serde_json::Value>,
 }
 
 impl std::ops::Deref for EntityOutput {

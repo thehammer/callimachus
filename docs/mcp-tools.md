@@ -103,6 +103,16 @@ Full metadata and top entities for one corpus.
 }
 ```
 
+Binary-export corpora also carry `platform` (the platform record), `routines` (function
+count) and `routines_without_c` (functions with `decompile_ok: false`). The counts come from
+the bundle manifest's `counts`, merged into the corpus config when the corpus is registered
+or re-indexed (see `binary-export.md`).
+
+```json
+{ "kind": "binary-export", "platform": {"id": "toy16", "cpu": "toycpu", "address_bits": 24},
+  "routines": 288, "routines_without_c": 11, ... }
+```
+
 #### HTTP
 ```
 GET /corpora/:id
@@ -336,6 +346,29 @@ Look up a named entity by name or ID.
   "confidence": 0.95
 }
 ```
+
+A `function` entity of a corpus with a knowledge-base build (`calli kb build`, see
+`knowledge-base.md`) also carries a `coverage` object from the latest build:
+
+```json
+"coverage": {
+  "status": "reached",                       // or "static-only"
+  "has_c": true,
+  "blocks": [ {"start": "0x001000", "end": "0x001009", "status": "reached",
+               "first": {"run": "r1", "frame": 120}},
+              {"start": "0x001014", "end": "0x00101f", "status": "static-only", "first": null} ],
+  "blocks_in_bundle": true,
+  "states": ["play"],                         // named states it was observed in
+  "first": {"run": "r1", "frame": 120},
+  "entered_from": [ {"from": "0x0021a8", "run": "r1", "frame": 120} ],   // ≤ 8, earliest first
+  "topics": [ {"topic": "weapons", "basis": "fact"} ],
+  "player_facing": true,
+  "runs": 2, "poked_runs": 0,
+  "build": "3f2a9c41d0e7"
+}
+```
+
+`calli inspect entity` prints the same as a short `coverage:` section.
 
 #### HTTP
 ```
@@ -876,6 +909,70 @@ calli scholion apply <corpus_id> rename <entity_id> <new_name>
 
 ---
 
+## Knowledge-base tools
+
+Both read the latest snapshot stored by `calli kb build` (cached by its input digest). A
+corpus without a build returns error code `no_build`. See `knowledge-base.md`.
+
+### `coverage`
+
+The coverage report as JSON, or one expansion.
+
+#### Input
+```json
+{ "corpus_id": "prog", "expand": "blocks.static-only", "topic": "weapons",
+  "player_facing": true, "limit": 50 }
+```
+
+All but `corpus_id` are optional. Without `expand` the output is the report JSON (the same
+content as `calli kb report --json`); each count is `{"count": N, "expand": "<key>"}`.
+Expansion keys: `routines.reached`, `routines.static-only`, `routines.without-c`,
+`blocks.static-only` (with `player_facing`), `hidden`, `outside-image`, `mid-block`,
+`overlaps`, `executed-in-data`, `bytes.<class>` (`code`, `data-table`, `asset`, `fill`,
+`unreached`, `unclassified`; ranges largest first), `runs`, `runs.unresolved`, `runs.poked`.
+
+#### Output of an expansion (`data` field)
+```json
+{ "key": "blocks.static-only", "topic": "weapons", "player_facing": true,
+  "total": 1, "shown": 1,
+  "items": [ {"function": "0x001000", "name": "weapon", "start": "0x001014", "end": "0x00101f",
+              "topics": [{"topic": "weapons", "basis": "fact"}], "player_facing": true} ] }
+```
+
+---
+
+### `code_by_state`
+
+Routines (and their blocks) observed executing in a program state.
+
+#### Input
+```json
+{ "corpus_id": "prog", "state": "play", "topic": "weapons", "touches": "var.dead", "limit": 20 }
+```
+
+`state` is a named state from the build config, `"any"`, or an inline condition object
+(`{"all": [{"var": "var.flow", "eq": 4}, {"var": "input", "held": "b"}]}`; see the
+condition grammar in `knowledge-base.md`). `touches` is an entity name, id or alias (a port,
+a variable, a fact id): only routines with a static `reads`, `writes` or `uses_table` edge to
+it are returned, and `not_observed` lists the ones among them never seen in the state.
+
+#### Output (`data` field)
+```json
+{ "corpus_id": "prog", "build": "3f2a9c41d0e7", "state": "play", "topic": null,
+  "touches": {"entity_id": "prog:ram_ff0200", "name": "RAM_ff0200"},
+  "total": 1,
+  "routines": [ {"entity_id": "prog:0x1000", "name": "weapon", "address": "0x001000",
+                 "runs": 2, "frames": 812, "first": {"run": "r1", "frame": 901},
+                 "blocks": [ {"start": "0x001000", "end": "0x001009", "runs": 2, "frames": 812,
+                              "first": {"run": "r1", "frame": 901}} ]} ],
+  "not_observed": [ {"entity_id": "prog:0x2000", "name": "respawn", "address": "0x002000"} ],
+  "unevaluable": [ {"run": "r3", "reason": "does not watch var.dead"} ] }
+```
+
+`frames` of a routine is the largest frame count of any of its blocks in the state.
+
+---
+
 ## Collection tools
 
 Collections group multiple corpora for cross-corpus queries. Create collections with `calli collection add` and add members with `calli collection add-member`.
@@ -1103,5 +1200,8 @@ Note: `collection_id` is taken from the `:id` path parameter and need not be in 
 | 25 | `collection_search` | collection | `POST /collections/:id/search` | No |
 | 26 | `collection_entity_resolve` | collection | `POST /collections/:id/entity/resolve` | No |
 | 27 | `collection_entity_meet` | collection | `POST /collections/:id/meet` | No |
+| — | `list_facts` | corpus | MCP-only | No |
+| — | `coverage` | corpus | MCP-only | No |
+| — | `code_by_state` | corpus | MCP-only | No |
 
 All query-time responses are assembled from pre-indexed artifacts. No tool calls an LLM at query time.

@@ -38,6 +38,12 @@ pub struct CorpusOverviewOutput {
     /// record from the corpus config (binary-export corpora).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<serde_json::Value>,
+    /// Binary-export corpora: routine count from the bundle manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routines: Option<u64>,
+    /// Binary-export corpora: routines without usable C (`decompile_ok: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routines_without_c: Option<u64>,
 }
 
 // ── list_facts ───────────────────────────────────────────────────────────────

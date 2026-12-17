@@ -48,6 +48,9 @@ enum Command {
     #[command(subcommand)]
     Facts(commands::facts::FactsCommand),
 
+    /// Evidence-backed knowledge base: runs, coverage build, report (see docs/knowledge-base.md).
+    #[command(subcommand)]
+    Kb(commands::kb::KbCommand),
     /// List the entities whose grounding changed since their artifacts were made
     /// (what the next `calli index` would re-derive). No LLM calls.
     Stale {
@@ -553,6 +556,11 @@ async fn main() -> Result<()> {
         Command::Facts(sub) => {
             let db = open_db(&db_path)?;
             commands::facts::run(sub, db)
+        }
+
+        Command::Kb(sub) => {
+            let db = open_db(&db_path)?;
+            commands::kb::run(sub, db)
         }
 
         Command::Stale {

@@ -17,6 +17,8 @@ use std::sync::Arc;
 /// All methods take `&self` and return `ToolResult<T>`.
 pub struct QueryService {
     db: Arc<dyn StorageBackend>,
+    /// Latest knowledge-base snapshots per corpus, keyed by input digest.
+    pub(crate) kb_cache: super::kb_service::KbCache,
     corrections: Option<CorrectionsEngine>,
     /// Optional embedding provider for semantic/hybrid search.
     /// When `None`, semantic and hybrid modes fall back to keyword search.
@@ -29,6 +31,7 @@ impl QueryService {
     pub fn new(db: Arc<dyn StorageBackend>) -> Self {
         Self {
             db,
+            kb_cache: Default::default(),
             corrections: None,
             embedder: None,
             adapters: None,
@@ -40,6 +43,7 @@ impl QueryService {
     pub fn with_corrections(db: Arc<dyn StorageBackend>, corrections: CorrectionsEngine) -> Self {
         Self {
             db,
+            kb_cache: Default::default(),
             corrections: Some(corrections),
             embedder: None,
             adapters: None,
@@ -178,6 +182,8 @@ impl QueryService {
                 platform: self
                     .platform_fact(&corpus.id)
                     .or_else(|| corpus.config.get("platform").cloned()),
+                routines: config_count(&corpus.config, "functions"),
+                routines_without_c: config_count(&corpus.config, "decompile_failed"),
             })
             .with_corpus_freshness(freshness))
         })
@@ -305,11 +311,15 @@ impl QueryService {
             })
             .unwrap_or_default();
         let (reference, variants) = self.linked_references(engine, corpus_id, &entity.id);
+        let coverage = (entity.kind == "function")
+            .then(|| self.entity_coverage(corpus_id, &entity.id))
+            .flatten();
         EntityOutput {
             entity,
             facts,
             reference,
             variants,
+            coverage,
         }
     }
 
@@ -455,7 +465,7 @@ impl QueryService {
         .with_corpus_freshness(freshness)
     }
 
-    fn entity_base(&self, input: EntityInput) -> ToolResult<Entity> {
+    pub(crate) fn entity_base(&self, input: EntityInput) -> ToolResult<Entity> {
         let freshness = self.corpus_freshness_for(&input.corpus_id);
         self.try_result(|| {
             // Resolve the requested id through merge corrections before DB lookup.
@@ -1456,6 +1466,11 @@ fn word_to_chapter_number(word: &str) -> Option<u32> {
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
+
+/// A count from the corpus config's `counts` (merged from a bundle manifest).
+fn config_count(config: &serde_json::Value, key: &str) -> Option<u64> {
+    config.get("counts")?.get(key)?.as_u64()
+}
 
 #[cfg(test)]
 mod tests {

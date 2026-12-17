@@ -1101,6 +1101,29 @@ impl StorageBackend for BackfillStorageWrapper {
         self.inner.schema_version()
     }
 
+    fn kb_run_add(&self, corpus_id: &str, run_id: &str, path: &str) -> Result<()> {
+        self.inner.kb_run_add(corpus_id, run_id, path)
+    }
+    fn kb_run_list(&self, corpus_id: &str) -> Result<Vec<(String, String)>> {
+        self.inner.kb_run_list(corpus_id)
+    }
+    fn kb_run_remove(&self, corpus_id: &str, run_id: &str) -> Result<bool> {
+        self.inner.kb_run_remove(corpus_id, run_id)
+    }
+    fn kb_snapshot_put(&self, corpus_id: &str, input_digest: &str, body: &str) -> Result<i64> {
+        self.inner.kb_snapshot_put(corpus_id, input_digest, body)
+    }
+    fn kb_snapshot_latest(
+        &self,
+        corpus_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::storage::KbSnapshotRow>> {
+        self.inner.kb_snapshot_latest(corpus_id, limit)
+    }
+    fn kb_snapshot_head(&self, corpus_id: &str) -> Result<Option<(i64, String)>> {
+        self.inner.kb_snapshot_head(corpus_id)
+    }
+
     // ── Backfill history writes (delegate to inner) ───────────────────────────
 
     fn chunk_history_insert(
