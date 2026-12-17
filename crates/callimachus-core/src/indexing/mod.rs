@@ -19,6 +19,7 @@ pub(crate) mod quota;
 pub mod reindex_pass;
 pub mod run_caps;
 pub mod semantic_pass;
+pub mod staleness;
 pub mod structure_pass;
 pub mod summarize_pass;
 pub mod theme_pass;

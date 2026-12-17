@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use callimachus_llm::{LlmProvider, model_tier};
 use uuid::Uuid;
 
@@ -13,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    grounding::{Grounding, GroundingContext},
+    grounding::{Grounding, GroundingContext, GroundingMode},
     layer2_cache,
     pipeline::IndexOptions,
     quota::quota_reason,
@@ -34,11 +36,22 @@ pub async fn run(
 
     let mut all_chunks = db.chunk_list(&corpus.id)?;
 
+    let grounding_ctx = GroundingContext::load(
+        Arc::clone(&db),
+        corpus,
+        Arc::clone(&adapter),
+        opts.grounding,
+    )?;
+    let grounded = grounding_ctx.mode != GroundingMode::None;
+
     // Skip chunks whose source file is unchanged according to the manifest.
     if let Some(m) = opts.change_manifest.as_ref() {
-        // Also keep chunks with no summary yet (left over from a stopped run).
+        // Also keep chunks with no summary yet (left over from a stopped run),
+        // and, with grounding on, function chunks: a changed fact makes their
+        // summary stale without touching the file.
         all_chunks.retain(|c| {
             m.is_dirty_for_chunk(c)
+                || (grounded && c.kind == "function")
                 || db
                     .summary_get(&corpus.id, &SummaryTargetKind::Chunk, &c.id)
                     .ok()
@@ -47,12 +60,6 @@ pub async fn run(
         });
     }
 
-    let grounding_ctx = GroundingContext::load(
-        Arc::clone(&db),
-        corpus,
-        Arc::clone(&adapter),
-        opts.grounding,
-    )?;
     let levels = adapter.summary_levels();
     let filter = opts
         .entity_filter
@@ -96,15 +103,30 @@ pub async fn run(
         tracing::info!("[summarize] level '{level_kind}': {level_total} chunks");
 
         for (i, chunk) in level_chunks.iter().enumerate() {
-            // Idempotent: skip if already summarized (unless --full).
+            // Function chunks are grounded through the entity they define; file
+            // and corpus levels stay ungrounded.
+            let grounding = if level_kind == "function" {
+                function_grounding(db.as_ref(), &grounding_ctx, chunk)
+            } else {
+                None
+            };
+
+            // Idempotent: skip if already summarized with the current grounding
+            // (unless --full). A summary made with another grounding is stale.
+            let mut restaled = false;
             if !opts.full
-                && db
-                    .summary_get(&corpus.id, &SummaryTargetKind::Chunk, &chunk.id)?
-                    .is_some()
+                && let Some(existing) =
+                    db.summary_get(&corpus.id, &SummaryTargetKind::Chunk, &chunk.id)?
             {
-                stats.skipped += 1;
-                log_progress(level_kind, i as u64 + 1, level_total);
-                continue;
+                let current = grounding
+                    .as_ref()
+                    .is_none_or(|g| g.matches_artifact(existing.grounding_hash.as_deref()));
+                if current {
+                    stats.skipped += 1;
+                    log_progress(level_kind, i as u64 + 1, level_total);
+                    continue;
+                }
+                restaled = true;
             }
 
             // Build context from child level summaries (if this is not the first level).
@@ -140,6 +162,7 @@ pub async fn run(
                             .change_manifest
                             .as_ref()
                             .map(|m| Provenance::concrete(m.current_version.as_str())),
+                        grounding_hash: None,
                         ..only.clone()
                     };
                     tracing::info!(
@@ -208,13 +231,6 @@ pub async fn run(
             // Layer-2 cache: a chunk summary is a deterministic function of the
             // (possibly rolled-up) input text, so we key on a hash of that
             // exact input plus depth + model. A hit skips the LLM call.
-            // Function chunks are grounded through the entity they define; file
-            // and corpus levels stay ungrounded.
-            let grounding = if level_kind == "function" {
-                function_grounding(db.as_ref(), &grounding_ctx, chunk)
-            } else {
-                None
-            };
             let cache_key = Layer2CacheKey {
                 artifact_kind: "summary".to_string(),
                 entity_id: Some(format!("{level_kind}:{}", chunk.id)),
@@ -233,8 +249,9 @@ pub async fn run(
                 .as_ref()
                 .map(|m| m.current_version.as_str())
                 .unwrap_or("");
-            let summarized = match layer2_cache::cache_get::<String>(db.as_ref(), &cache_key) {
-                Ok(Some(hit)) => Ok(Some(hit)),
+            let summarized = match layer2_cache::cache_get::<CachedSummary>(db.as_ref(), &cache_key)
+            {
+                Ok(Some(hit)) => Ok(Some(hit.into_text())),
                 Ok(None) => match summarize_with(
                     adapter.as_ref(),
                     &context_chunk,
@@ -245,9 +262,17 @@ pub async fn run(
                 .await
                 {
                     Ok(Some(text)) => {
+                        let block = grounding
+                            .as_ref()
+                            .filter(|g| !g.is_empty())
+                            .and_then(|g| g.block_opt());
                         if !opts.estimate
-                            && let Err(e) =
-                                layer2_cache::cache_put(db.as_ref(), &cache_key, &text, sha)
+                            && let Err(e) = layer2_cache::cache_put(
+                                db.as_ref(),
+                                &cache_key,
+                                &CachedSummary::new(&text, block),
+                                sha,
+                            )
                         {
                             tracing::warn!("summary cache_put failed for {}: {e}", chunk.id);
                         }
@@ -272,6 +297,7 @@ pub async fn run(
                             text,
                             &llm_arc,
                             version,
+                            grounding.as_ref().map(|g| g.artifact_hash().to_string()),
                         );
                         if opts.estimate {
                             estimated.insert(chunk.id.clone(), summary);
@@ -280,6 +306,9 @@ pub async fn run(
                         }
                     }
                     stats.processed += 1;
+                    if restaled {
+                        stats.restaled += 1;
+                    }
                 }
                 Ok(None) => {
                     stats.skipped += 1;
@@ -300,6 +329,12 @@ pub async fn run(
         }
     }
 
+    if stats.restaled > 0 {
+        tracing::info!(
+            "[summarize] re-derived {} summaries whose grounding changed",
+            stats.restaled
+        );
+    }
     tracing::info!("{}", grounding_ctx.log_line("summarize"));
 
     // ── Corpus-level summary ──────────────────────────────────────────────────
@@ -439,6 +474,7 @@ pub async fn run(
                     model_tier: tier,
                     generated_at: chrono::Utc::now().to_rfc3339(),
                     provenance,
+                    grounding_hash: None,
                 };
                 db.summary_upsert(&summary)?;
             }
@@ -487,6 +523,7 @@ fn make_summary(
     text: String,
     llm: &Arc<dyn LlmProvider>,
     version: Option<&str>,
+    grounding_hash: Option<String>,
 ) -> Summary {
     let model = llm.name().to_string();
     let tier = model_tier(&model).to_string();
@@ -501,6 +538,37 @@ fn make_summary(
         model_tier: tier,
         generated_at: chrono::Utc::now().to_rfc3339(),
         provenance: version.map(Provenance::concrete),
+        grounding_hash,
+    }
+}
+
+/// A chunk summary as stored in the Layer-2 cache: bare text, or, for a
+/// grounded one, the text plus the verified-context block it was derived with.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum CachedSummary {
+    Text(String),
+    Grounded {
+        text: String,
+        grounding_block: String,
+    },
+}
+
+impl CachedSummary {
+    fn new(text: &str, grounding_block: Option<&str>) -> Self {
+        match grounding_block {
+            Some(block) => Self::Grounded {
+                text: text.to_string(),
+                grounding_block: block.to_string(),
+            },
+            None => Self::Text(text.to_string()),
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Text(text) | Self::Grounded { text, .. } => text,
+        }
     }
 }
 

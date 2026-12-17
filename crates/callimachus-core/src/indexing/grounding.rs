@@ -87,6 +87,20 @@ impl Grounding {
         self.block.is_empty() && self.annotated_content.is_none()
     }
 
+    /// The hash that identifies this grounding on artifacts and Layer-2 cache
+    /// keys: `""` when empty (so ungrounded entities keep the keys and
+    /// artifacts they always had), otherwise [`hash`](Self::hash).
+    pub fn artifact_hash(&self) -> &str {
+        if self.is_empty() { "" } else { &self.hash }
+    }
+
+    /// True when an artifact stamped with `stored` was derived with this
+    /// grounding. `None` (an artifact from before grounding hashes were
+    /// recorded) counts as an empty grounding.
+    pub fn matches_artifact(&self, stored: Option<&str>) -> bool {
+        stored.unwrap_or("") == self.artifact_hash()
+    }
+
     /// The block as the adapters want it (`None` when empty).
     pub fn block_opt(&self) -> Option<&str> {
         (!self.block.is_empty()).then_some(self.block.as_str())
