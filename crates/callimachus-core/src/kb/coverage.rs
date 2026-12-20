@@ -364,9 +364,11 @@ pub fn join(input: &JoinInput) -> Snapshot {
 
     let (mut hidden, region_pcs) = group_hidden_regions(observed.hidden_pcs, functions);
     let routine_blocks = routine_blocks(&blocks);
+    let calls = static_calls(input);
     let (routine_entries, dispatch, interrupt_entered) = trace_edges(
         &resolved,
         code,
+        &calls,
         &func_index,
         &blocks,
         &routine_blocks,
@@ -1073,9 +1075,16 @@ fn group_hidden_regions(
 /// the last of its basic block (control transfers end a block). It is left
 /// out of the entering edges and noted in the returned set. A source the code
 /// map has no block for cannot be told from a call and stays one.
+///
+/// When the corpus has `calls` edges, an edge into a vector-target routine is
+/// a call only when a static `calls` edge runs from the source routine to it;
+/// otherwise it is an interrupt entry. A corpus with no `calls` edges at all
+/// cannot say, so the instruction test above decides.
+#[allow(clippy::too_many_arguments)]
 fn trace_edges(
     resolved: &[&EvidenceRun],
     code: &CodeMap,
+    calls: &StaticCalls,
     func_index: &BTreeMap<u64, usize>,
     blocks: &[Block],
     routine_blocks: &RoutineBlocks,
@@ -1096,9 +1105,19 @@ fn trace_edges(
         .flatten()
         .map(|b| (b.start, b.end, b.last))
         .collect();
-    let is_interrupted = |pc: u64| {
+    let mid_block = |pc: u64| {
         let i = spans.partition_point(|s| s.0 <= pc);
         i > 0 && spans[i - 1].1 >= pc && spans[i - 1].2 != pc
+    };
+    let lookup = RoutineLookup::new(functions, blocks);
+    let is_interrupt_entry = |from: u64, to: u64| {
+        if !calls.known {
+            return mid_block(from);
+        }
+        match lookup.routine_at(from) {
+            Some(src) => !calls.pairs.contains(&(src, to)),
+            None => false,
+        }
     };
     let mut region_entries: BTreeMap<usize, EntryMap> = BTreeMap::new();
     let mut dispatch_targets: BTreeMap<u64, Vec<(usize, u32)>> = BTreeMap::new();
@@ -1152,7 +1171,7 @@ fn trace_edges(
             if let Some(&fi) = func_index.get(&e.to)
                 && !inside_routine(&functions[fi], e.from)
             {
-                if functions[fi].vector && is_interrupted(e.from) {
+                if functions[fi].vector && is_interrupt_entry(e.from, e.to) {
                     interrupt_entered.insert(e.to);
                 } else {
                     keep_earliest(
@@ -1277,6 +1296,129 @@ fn topic_maps<'a>(input: &'a JoinInput) -> (TopicMap<'a>, TopicMap<'a>) {
     (topics_of_entity, edge_topics)
 }
 
+/// How many `calls` hops player-facing status spreads from a routine that
+/// touches player-facing state. Bounded so it stays a hint about the code
+/// around the state, not a reachability closure of the whole program.
+pub const PF_CALLEE_DEPTH: usize = 2;
+
+/// Why each routine is player-facing, by entity id.
+///
+/// A routine is player-facing when it reads, writes or uses a table of a
+/// variable or table whose fact has a player-facing topic, or is itself
+/// anchored to such a topic. Callees of those routines, up to
+/// [`PF_CALLEE_DEPTH`] `calls` hops away, are player-facing too when they
+/// touch state of any topic (read, write or table), because the helper that
+/// a player-facing routine calls to work on state belongs to the same feature.
+fn player_facing_basis(
+    input: &JoinInput,
+    topics_of_entity: &TopicMap,
+) -> BTreeMap<String, Vec<PfBasis>> {
+    let pf = &input.config.player_facing_topics;
+    let mut basis: BTreeMap<String, BTreeSet<PfBasis>> = BTreeMap::new();
+    // Routine → a topic of state it touches, whatever the topic.
+    let mut touches: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut calls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (entity, ts) in topics_of_entity {
+        for t in ts.iter().filter(|t| pf.iter().any(|p| p == *t)) {
+            basis
+                .entry(entity.to_string())
+                .or_default()
+                .insert(PfBasis {
+                    kind: "fact".to_string(),
+                    topic: t.to_string(),
+                    via: entity.to_string(),
+                });
+        }
+    }
+    for e in input.edges {
+        if e.kind == "calls" {
+            calls
+                .entry(e.from.as_str())
+                .or_default()
+                .push(e.to.as_str());
+            continue;
+        }
+        let kind = match e.kind.as_str() {
+            "reads" => "read",
+            "writes" => "write",
+            "uses_table" => "table",
+            _ => continue,
+        };
+        let Some(ts) = topics_of_entity.get(e.to.as_str()) else {
+            continue;
+        };
+        for t in ts {
+            touches.entry(e.from.as_str()).or_insert(t);
+            if pf.iter().any(|p| p == t) {
+                basis.entry(e.from.clone()).or_default().insert(PfBasis {
+                    kind: kind.to_string(),
+                    topic: t.to_string(),
+                    via: e.to.clone(),
+                });
+            }
+        }
+    }
+    let direct: Vec<String> = basis.keys().cloned().collect();
+    for start in &direct {
+        let mut frontier = vec![start.as_str()];
+        let mut seen: BTreeSet<&str> = BTreeSet::from([start.as_str()]);
+        for _ in 0..PF_CALLEE_DEPTH {
+            let mut next = Vec::new();
+            for caller in frontier {
+                for &callee in calls.get(caller).into_iter().flatten() {
+                    if !seen.insert(callee) {
+                        continue;
+                    }
+                    next.push(callee);
+                    if !direct.iter().any(|d| d == callee)
+                        && let Some(&topic) = touches.get(callee)
+                    {
+                        basis
+                            .entry(callee.to_string())
+                            .or_default()
+                            .insert(PfBasis {
+                                kind: "callee".to_string(),
+                                topic: topic.to_string(),
+                                via: caller.to_string(),
+                            });
+                    }
+                }
+            }
+            frontier = next;
+        }
+    }
+    basis
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+/// The static call graph over routine addresses.
+struct StaticCalls {
+    /// False when the corpus has no `calls` edge at all.
+    known: bool,
+    /// (caller address, callee address).
+    pairs: BTreeSet<(u64, u64)>,
+}
+
+fn static_calls(input: &JoinInput) -> StaticCalls {
+    let by_entity: BTreeMap<String, u64> = input
+        .code
+        .functions
+        .iter()
+        .map(|f| (format!("{}:{}", input.corpus_id, f.entity_key), f.address))
+        .collect();
+    let mut known = false;
+    let mut pairs = BTreeSet::new();
+    for e in input.edges.iter().filter(|e| e.kind == "calls") {
+        known = true;
+        if let (Some(&a), Some(&b)) = (by_entity.get(&e.from), by_entity.get(&e.to)) {
+            pairs.insert((a, b));
+        }
+    }
+    StaticCalls { known, pairs }
+}
+
 /// Maps a pc to the address of the routine holding it: by range first, then
 /// by block extent.
 struct RoutineLookup {
@@ -1340,6 +1482,7 @@ fn build_routines(
 ) -> Vec<Routine> {
     let config = input.config;
     let (topics_of_entity, edge_topics) = topic_maps(input);
+    let mut pf_basis = player_facing_basis(input, &topics_of_entity);
     let poked: BTreeSet<&str> = summaries
         .iter()
         .filter(|s| s.poked && s.resolved())
@@ -1398,9 +1541,8 @@ fn build_routines(
                 basis: b.to_string(),
             })
             .collect();
-        let player_facing = topics
-            .iter()
-            .any(|t| config.player_facing_topics.contains(&t.topic));
+        let player_facing_basis = pf_basis.remove(&entity_id).unwrap_or_default();
+        let player_facing = !player_facing_basis.is_empty();
         let run_set = routine_runs.remove(&f.address).unwrap_or_default();
         let entries = routine_entries.remove(&f.address).unwrap_or_default();
         routines.push(Routine {
@@ -1413,6 +1555,7 @@ fn build_routines(
             blocks: bs,
             topics,
             player_facing,
+            player_facing_basis,
             states,
             first,
             entered_by_interrupt: entries.is_empty() && interrupt_entered.contains(&f.address),

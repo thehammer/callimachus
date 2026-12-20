@@ -1294,9 +1294,29 @@ fn a_dispatch_beyond_the_claimed_count_is_a_review_item_never_a_contradiction() 
 }
 
 #[test]
-fn table_count_is_supported_when_the_highest_observed_index_is_the_last() {
+fn a_reader_edge_to_the_last_index_alone_does_not_verify_the_count() {
+    // A reader's edge to the last index looks the same as a direct call.
     let s = table_count(4).snapshot(&[dispatching("r1", &[1, 3])]);
-    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+    let c = claim(&s, "survey.jump-count");
+    assert_ne!(c.status, Status::Verified, "{:?}", c.evidence);
+    assert_eq!(c.status, c.base);
+    assert!(counted(c, Effect::Supports).is_empty(), "{:?}", c.evidence);
+    assert!(counted(c, Effect::Contradicts).is_empty());
+    assert!(
+        has_review(&s, "table-count-last-index", "survey.jump-count"),
+        "{:?}",
+        s.review
+    );
+}
+
+#[test]
+fn a_count_with_no_dispatch_at_the_last_index_raises_no_last_index_item() {
+    let s = table_count(4).snapshot(&[dispatching("r1", &[0, 1])]);
+    assert!(
+        !s.review.iter().any(|r| r.kind == "table-count-last-index"),
+        "{:?}",
+        s.review
+    );
 }
 
 #[test]
@@ -1330,7 +1350,14 @@ fn table_count_may_name_the_table_by_its_fact() {
         vec![],
     ));
     let s = w.snapshot(&[dispatching("r1", &[3])]);
-    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+    // The check resolves the table by its fact (it is evaluated, with the
+    // last-index review item), and a last-index reader edge does not verify.
+    assert_eq!(claim(&s, "survey.jump-count").status, Status::Inferred);
+    assert!(
+        has_review(&s, "table-count-last-index", "survey.jump-count"),
+        "{:?}",
+        s.review
+    );
 }
 
 #[test]
@@ -1386,7 +1413,19 @@ fn an_explicit_check_on_a_code_table_fact_replaces_the_automatic_one() {
     let s = w.snapshot(&[dispatching("r1", &[3])]);
     let c = claim(&s, "table.jump");
     assert!(!c.check_auto);
-    assert_eq!(c.status, Status::Verified);
+    // Explicit check (count 4) evaluated: index 3 is the last index, which
+    // does not verify; the automatic check (count 3) would have said "above".
+    assert_eq!(c.status, Status::Inferred);
+    assert!(
+        has_review(&s, "table-count-last-index", "table.jump"),
+        "{:?}",
+        s.review
+    );
+    assert!(
+        !has_review(&s, "table-count-above", "table.jump"),
+        "{:?}",
+        s.review
+    );
 }
 
 // ── Perturbation ─────────────────────────────────────────────────────────────
@@ -2380,7 +2419,8 @@ fn a_target_entered_from_one_instruction_of_the_reader_is_still_observed() {
         "{:?}",
         s.review
     );
-    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+    // Index 3 of 4 is the last index: a reader edge there does not verify.
+    assert_ne!(claim(&s, "survey.jump-count").status, Status::Verified);
 }
 
 #[test]

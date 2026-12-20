@@ -83,6 +83,24 @@ pub async fn run(
         all_chunks.push((source.path.clone(), source_hash, chunks));
     }
 
+    // A bundle is a complete snapshot of the program: every function it lists
+    // is in it, and a function it no longer lists is gone. After a full chunk
+    // pass over one, whatever the corpus holds that the bundle no longer
+    // produces is stale. Incremental and resumed passes see only part of the
+    // source, so they leave the store alone.
+    let sweep = corpus.kind == "binary-export"
+        && !opts.dry_run
+        && opts.from_chunk.is_none()
+        && manifest.is_none_or(|m| m.all_dirty);
+    let produced: std::collections::HashSet<(String, String)> = if sweep {
+        all_chunks
+            .iter()
+            .flat_map(|(_, _, cs)| cs.iter().map(|c| (c.id.clone(), c.location.uri())))
+            .collect()
+    } else {
+        Default::default()
+    };
+
     let total: u64 = all_chunks.iter().map(|(_, _, cs)| cs.len() as u64).sum();
     let mut resume_seen = opts.from_chunk.is_none(); // If no resume point, start immediately.
 
@@ -134,5 +152,62 @@ pub async fn run(
         }
     }
 
+    if sweep {
+        sweep_stale_chunks(db.as_ref(), corpus, &produced)?;
+    }
+
     Ok(stats)
+}
+
+/// Remove the chunks a full pass over a snapshot source no longer produces.
+/// A chunk whose function is gone takes its entities and edges with it (the
+/// structure pass re-derives the rest from the chunks that remain); a chunk
+/// whose function was re-decompiled is replaced by its new content.
+fn sweep_stale_chunks(
+    db: &dyn StorageBackend,
+    corpus: &Corpus,
+    produced: &std::collections::HashSet<(String, String)>,
+) -> anyhow::Result<()> {
+    let produced_uris: std::collections::HashSet<&str> =
+        produced.iter().map(|(_, u)| u.as_str()).collect();
+    let produced_ids: std::collections::HashSet<&str> =
+        produced.iter().map(|(i, _)| i.as_str()).collect();
+    let mut gone: Vec<String> = Vec::new();
+    let mut replaced: Vec<String> = Vec::new();
+    for c in db.chunk_list(&corpus.id)? {
+        if produced_ids.contains(c.id.as_str()) {
+            continue;
+        }
+        if produced_uris.contains(c.location.uri().as_str()) {
+            replaced.push(c.id);
+        } else {
+            gone.push(c.id);
+        }
+    }
+    for id in &replaced {
+        db.summary_delete_for_target(&corpus.id, id)?;
+        db.chunk_delete_by_id(id)?;
+    }
+    if !gone.is_empty() {
+        let mark = format!("snapshot:{}", produced_digest(produced));
+        db.cascade_delete_dirty_subtree(&corpus.id, &gone, &mark)?;
+    }
+    if !gone.is_empty() || !replaced.is_empty() {
+        tracing::info!(
+            "[chunk] removed {} chunks of functions that are gone and {} replaced chunks",
+            gone.len(),
+            replaced.len()
+        );
+    }
+    Ok(())
+}
+
+fn produced_digest(produced: &std::collections::HashSet<(String, String)>) -> String {
+    let mut ids: Vec<&str> = produced.iter().map(|(i, _)| i.as_str()).collect();
+    ids.sort_unstable();
+    let mut h = Sha256::new();
+    for i in ids {
+        h.update(i.as_bytes());
+    }
+    hex::encode(h.finalize())
 }

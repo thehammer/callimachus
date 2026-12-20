@@ -55,6 +55,13 @@ pub enum CorpusCommand {
     },
 }
 
+impl CorpusCommand {
+    /// True when the command only reads the store.
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, CorpusCommand::List | CorpusCommand::Status { .. })
+    }
+}
+
 pub fn run(cmd: CorpusCommand, db: &dyn StorageBackend, _config: &GlobalConfig) -> Result<()> {
     // The registry this binary was built with — used to annotate (not gate)
     // corpora whose adapter isn't compiled into this build.

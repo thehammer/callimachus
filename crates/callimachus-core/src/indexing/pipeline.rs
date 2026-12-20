@@ -600,7 +600,9 @@ impl IndexPipeline {
         //
         // We probe only if any tier provider exposes a budget (i.e. it is an
         // AnthropicApiProvider).  Non-budget providers are no-ops anyway.
-        if uses_budget {
+        // A run with no LLM pass makes no call, so it does not probe either.
+        let runs_llm = opts.passes.iter().any(is_llm_pass);
+        if uses_budget && runs_llm {
             tiers.haiku.probe_rate_limits().await;
             tiers.sonnet.probe_rate_limits().await;
             tiers.opus.probe_rate_limits().await;
@@ -898,7 +900,7 @@ impl IndexPipeline {
         result.refused_calls = usage_now
             .refused_calls
             .saturating_sub(usage_at_start.refused_calls);
-        if !opts_local.dry_run && !opts_local.estimate {
+        if !opts_local.dry_run && !opts_local.estimate && runs_llm {
             if result.truncated_calls > 0 || result.refused_calls > 0 {
                 tracing::warn!("[pipeline] run summary: {}", result.llm_outcome_line());
             } else {

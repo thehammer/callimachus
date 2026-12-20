@@ -269,33 +269,27 @@ impl Evaluator<'_> {
         let mut vars = check.variables(self.input.config);
         vars.extend(depends_on.iter().cloned());
         e.variables = vars.iter().cloned().collect();
-        let (below, above, evaluable) = self.observe(e, check, &vars);
+        let (bounds, evaluable) = self.observe(e, check, &vars);
         e.evidence.sort();
         e.status = final_status(e.base, &e.evidence);
         self.summarize(e);
-        review_check(
-            e,
-            check,
-            (below, above),
-            evaluable,
-            !self.runs.is_empty(),
-            review,
-        );
+        review_check(e, check, bounds, evaluable, !self.runs.is_empty(), review);
     }
 
     /// Run the check over every run, appending evidence and not-evaluable
-    /// runs to `e`. Returns the highest unperturbed `below` and `above` and
-    /// the number of runs that could evaluate the check.
+    /// runs to `e`. Returns the highest unperturbed `below`, `above` and
+    /// last-index dispatch and the number of runs that could evaluate the check.
     fn observe(
         &self,
         e: &mut ClaimEntry,
         check: &Check,
         vars: &BTreeSet<String>,
-    ) -> (Option<u32>, Option<u32>, usize) {
+    ) -> (TableBounds, usize) {
         let mask = self.s.address_mask;
         let empty = BTreeMap::new();
         let mut below: Option<u32> = None;
         let mut above: Option<u32> = None;
+        let mut last: Option<u32> = None;
         let mut evaluable = 0;
         for run in &self.runs {
             let named = self
@@ -330,6 +324,9 @@ impl Evaluator<'_> {
             if !perturbed && let Some(h) = outcome.above {
                 above = Some(above.map_or(h, |b| b.max(h)));
             }
+            if !perturbed && let Some(h) = outcome.last {
+                last = Some(last.map_or(h, |b| b.max(h)));
+            }
             for o in outcome.observations {
                 e.evidence.push(EvidenceRecord {
                     effect: o.effect,
@@ -348,7 +345,7 @@ impl Evaluator<'_> {
                 });
             }
         }
-        (below, above, evaluable)
+        (TableBounds { below, above, last }, evaluable)
     }
 
     /// Supporting runs and states and perturbed runs, from the evidence.
@@ -388,11 +385,22 @@ impl Evaluator<'_> {
     }
 }
 
+/// What the runs' dispatch edges say about a table count, besides evidence.
+#[derive(Debug, Clone, Copy, Default)]
+struct TableBounds {
+    /// Highest index below the last one.
+    below: Option<u32>,
+    /// Highest index at or beyond the count.
+    above: Option<u32>,
+    /// The last index (`count - 1`) was reached.
+    last: Option<u32>,
+}
+
 /// The review items an evaluated check raises.
 fn review_check(
     e: &ClaimEntry,
     check: &Check,
-    (below, above): (Option<u32>, Option<u32>),
+    TableBounds { below, above, last }: TableBounds,
     evaluable: usize,
     any_run: bool,
     review: &mut Vec<ReviewItem>,
@@ -405,6 +413,16 @@ fn review_check(
             subject: e.id.clone(),
             detail: format!(
                 "an edge from a reader reaches index {h}, at or beyond the claimed count {count}; reader edges can be direct calls rather than dispatches, so this is not a contradiction"
+            ),
+        });
+    }
+    if let Some(h) = last {
+        let count = check.claimed_count().unwrap_or(0);
+        review.push(ReviewItem {
+            kind: "table-count-last-index".into(),
+            subject: e.id.clone(),
+            detail: format!(
+                "an edge from a reader reaches the last index {h} of the claimed count {count}; a reader edge can be a direct call rather than a dispatch, so it does not verify the count"
             ),
         });
     }
@@ -431,7 +449,12 @@ fn review_check(
                     .join("; ")
             ),
         });
-    } else if evaluable > 0 && e.evidence.is_empty() && below.is_none() && above.is_none() {
+    } else if evaluable > 0
+        && e.evidence.is_empty()
+        && below.is_none()
+        && above.is_none()
+        && last.is_none()
+    {
         review.push(ReviewItem {
             kind: "no-observation".into(),
             subject: e.id.clone(),

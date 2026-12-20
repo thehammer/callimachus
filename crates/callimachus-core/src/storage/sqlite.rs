@@ -47,6 +47,14 @@ impl SqliteBackend {
         })
     }
 
+    /// Open an existing database for reading: no write, no migration. Refuses
+    /// an older schema (see [`Database::open_read_only`]).
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        Ok(Self {
+            db: Arc::new(Mutex::new(Database::open_read_only(path)?)),
+        })
+    }
+
     /// Open an in-memory database. Useful for tests.
     pub fn open_in_memory() -> Result<Self> {
         Ok(Self {

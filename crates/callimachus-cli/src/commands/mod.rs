@@ -14,6 +14,7 @@ pub mod kb;
 mod kb_tests;
 pub mod link;
 pub mod mcp;
+pub mod migrate;
 #[cfg(test)]
 mod observed_tests;
 pub mod pinakes;

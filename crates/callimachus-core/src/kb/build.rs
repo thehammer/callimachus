@@ -27,6 +27,10 @@ use super::status::{ClaimsInput, LlmArtifacts, apply};
 /// Static edge kinds the build and queries use.
 pub const STATIC_EDGE_KINDS: [&str; 3] = ["reads", "writes", "uses_table"];
 
+/// Edge kinds the join reads: the static kinds plus `calls`, which spreads
+/// player-facing status to callees and says which entering edges are calls.
+const JOIN_EDGE_KINDS: [&str; 4] = ["reads", "writes", "uses_table", "calls"];
+
 /// The result of `kb build`.
 #[derive(Debug, Clone)]
 pub struct BuildOutcome {
@@ -143,12 +147,12 @@ pub fn load_facts(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<FactIn
     Ok(facts)
 }
 
-/// `reads`, `writes` and `uses_table` edges of the corpus, sorted.
+/// `reads`, `writes`, `uses_table` and `calls` edges of the corpus, sorted.
 pub fn static_edges(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<StaticEdge>> {
     let mut edges: Vec<StaticEdge> = db
         .edge_list(corpus_id)?
         .into_iter()
-        .filter(|e| STATIC_EDGE_KINDS.contains(&e.kind.as_str()))
+        .filter(|e| JOIN_EDGE_KINDS.contains(&e.kind.as_str()))
         .map(|e| StaticEdge {
             from: e.from_entity_id,
             kind: e.kind,
@@ -427,7 +431,13 @@ fn resolve_about(
     use crate::corrections::address::{canonical, parse_address};
     let mut out = BTreeSet::new();
     if let Some(a) = parse_address(about).filter(|_| about.starts_with("0x")) {
-        if let Some(f) = code.functions.iter().find(|f| f.address == a) {
+        // An address inside a routine names that routine, not only its entry.
+        if let Some(f) = code
+            .functions
+            .iter()
+            .find(|f| f.address == a)
+            .or_else(|| code.functions.iter().find(|f| f.contains(a)))
+        {
             out.insert(format!("{corpus_id}:{}", f.entity_key));
         } else {
             let name = canonical(a);
@@ -651,25 +661,39 @@ pub fn build_with(
     })
 }
 
-/// Record the absolute path of the config file in the corpus config (or drop
-/// the key when the config is not a file), so staleness can re-read it.
+/// The corpus-config key holding the config file's canonical path, recorded
+/// beside [`CONFIG_PATH_KEY`] for display and for a config that has moved.
+pub const CONFIG_REAL_PATH_KEY: &str = "kb_config_real_path";
+
+/// Record where the config file is, so staleness can re-read it: the absolute
+/// path as it was given (not resolved through symlinks, because the claims
+/// files are read relative to it exactly as given) and, apart, its canonical
+/// path. Drops both keys when the config is not a file.
 fn record_config_path(db: &dyn StorageBackend, corpus_id: &str, config_file: &str) -> Result<()> {
     let corpus = db.corpus_require(corpus_id)?;
-    let path = std::fs::canonicalize(config_file)
+    let given = std::fs::canonicalize(config_file)
+        .ok()
+        .and_then(|_| std::path::absolute(config_file).ok())
+        .map(|p| p.display().to_string());
+    let real = std::fs::canonicalize(config_file)
         .ok()
         .map(|p| p.display().to_string());
     let mut config = corpus.config.clone();
-    let current = config.get(CONFIG_PATH_KEY).and_then(|v| v.as_str());
-    if current == path.as_deref() {
+    let same = |key: &str, now: &Option<String>| {
+        config.get(key).and_then(|v| v.as_str()) == now.as_deref()
+    };
+    if same(CONFIG_PATH_KEY, &given) && same(CONFIG_REAL_PATH_KEY, &real) {
         return Ok(());
     }
     let Some(obj) = config.as_object_mut() else {
         return Ok(());
     };
-    match path {
-        Some(p) => obj.insert(CONFIG_PATH_KEY.into(), p.into()),
-        None => obj.remove(CONFIG_PATH_KEY),
-    };
+    for (key, value) in [(CONFIG_PATH_KEY, given), (CONFIG_REAL_PATH_KEY, real)] {
+        match value {
+            Some(p) => obj.insert(key.into(), p.into()),
+            None => obj.remove(key),
+        };
+    }
     db.corpus_set_config(corpus_id, &config)
 }
 

@@ -162,6 +162,10 @@ and computes a snapshot. Everything is deterministic: sorted collections, no tim
   holds `vector`) and the source must be an instruction that is not the last of its basic block
   (a control transfer ends a block). With no block list, or an interrupt that lands on a block's
   last instruction, the edge cannot be told from a call and counts as one.
+  When the corpus has static `calls` edges, the rule is stricter and simpler for a vector-target
+  routine: an entering edge is a call only if a `calls` edge runs from the source routine to it;
+  otherwise it is an interrupt entry. A corpus with no `calls` edge at all falls back to the
+  instruction test above.
 - Runs that executed any of its blocks, and how many of those were poked.
 
 ### Hidden code
@@ -206,8 +210,27 @@ A routine belongs to topic T:
 - **by edge** when it has a `writes` edge to a variable, or a `uses_table` edge to a table,
   whose anchored fact has topic T.
 
-It is **player-facing** when any of its topics is in `player_facing_topics`. The basis
-(`fact` wins over `edge`) is kept for display.
+The topic of a routine comes from what it writes or uses a table of; a routine that only
+**reads** a variable has no topic by that edge, but see player-facing below.
+
+A routine is **player-facing** when it **reads or writes** a variable, or uses a table, whose
+fact has a topic in `player_facing_topics`, or is itself anchored to a fact with such a topic.
+That includes a routine that only reads the state (a weapon routine that reads a per-shot target
+slot but never writes it). The evidence run format records no variable reads, so only the
+static `reads`, `writes` and `uses_table` edges count.
+
+It also covers **callees**: a routine called (`calls` edge), directly or through one more
+call (depth 2, `PF_CALLEE_DEPTH`), by a player-facing routine is player-facing when it touches
+state that has any topic, read, write or table. The spread stops at two hops from a routine
+that touches player-facing state itself, so a helper shared across the program does not turn
+everything player-facing.
+
+Every player-facing routine records its **basis**: one entry per reason, `write`, `read`,
+`table`, `fact` or `callee`, with the topic and the variable, table or calling routine behind
+it. `kb show` (`routines.*`, `blocks.*`) and the report print it as
+`(player-facing by read rom:RAM_ff0010 (weapons))`, and the JSON carries
+`player_facing_basis`, so a reviewer can see why a routine is listed. The `topics` list (and
+`--topic`) is unchanged: it is by fact and by write/table edge.
 
 ### Bytes
 
@@ -406,12 +429,46 @@ disappeared). The first build prints `changed: first build`.
 | `bytes.<class>` | ranges of `code`, `data-table`, `asset`, `fill`, `unreached`, `unclassified`, largest first |
 | `runs`, `runs.unresolved`, `runs.poked` | registered runs |
 
-`kb seeds` writes the hidden-code regions as a seeds file for the decompiler, and writes
-nothing (saying so) when there is no hidden code:
+`kb seeds --out FILE` writes the hidden-code regions as a seeds file for the decompiler, and
+writes nothing (saying so) when there is no hidden code and no earlier file:
 
 ```json
-{"format":1,"kind":"code-seeds","seeds":[{"address":"0x00a120","reason":"executed in run w-items-run frame 1204, entered from 0x0021a8"}]}
+{"format":1,"kind":"code-seeds","round":1,"seeds":[{"address":"0x00a120","reason":"executed in run w-items-run frame 1204, entered from 0x0021a8","first_round":1}]}
 ```
+
+The file is **cumulative**. When `FILE` already holds the seeds of earlier rounds, `kb seeds`
+keeps every one of them, adds the regions that are hidden now (each new seed gets the current
+`round` as its `first_round`) and writes the union. A seed stays after the decompiler has made
+it a routine and the region is no longer hidden; without that, the next round would seed only
+the new regions, the old ones would turn hidden again and the loop would never settle.
+
+A seed the decompiler could not make a routine is marked `"failed": true` in the file (the
+decompiler, or you, set it) and `kb seeds` moves it to a separate `failed` list ("could not be
+made a routine"). It is never proposed again, even if a region still points there.
+
+The loop: build, `kb seeds --out seeds.json`, `decompile --seeds seeds.json`, re-index, rebuild
+with the same runs, and repeat. **Stop** when a round adds no new seed, or only failed ones;
+`kb seeds` says `no new seeds: the loop has converged, stop`.
+
+## Read-only commands, `migrate`, `about`
+
+Commands that only read the store (`corpus list`, `corpus status`, `kb report`, `kb show`,
+`kb fact`, `kb seeds`, `kb runs list`, `facts list`, `facts show`, `stale`, `inspect`, `export`,
+`status`, `about`) open it read-only and never upgrade it. When the store's schema is older
+than the binary's they refuse:
+
+```
+store is at schema 22; run `calli migrate` (or any write command) to upgrade
+```
+
+`calli migrate` upgrades the store (it prints the schema before and after). The staleness the
+query tools compute is cached per corpus by the snapshot, the corrections (fact edits), and
+the modification times of the run folders, `run.json` files, config and claims files.
+
+`calli about <corpus> <address> [--json]` names the routine and block holding an address. An
+address inside a routine resolves to that routine and the block holding it (a claim's `about`
+entry takes the same address form), and a routine without a block of its own, such as a
+one-byte function, has one block: the routine itself.
 
 ## Observations in grounding
 
@@ -713,6 +770,7 @@ it) makes it inferred; a run that executes that code verifies it.
 |---|---|
 | `confirmed-no-observation` | a `confirmed` fact that is neither verified nor contradicted |
 | `table-count-below` | `table_count` with h < count − 1 in every counted run |
+| `table-count-last-index` | `table_count` whose only dispatch evidence is a reader's edge to the last index (`count − 1`); a direct call looks the same, so it does not verify the count |
 | `table-count-above` | `table_count` with a reader edge to an index at or beyond the count (not a contradiction: reader edges can be direct calls) |
 | `not-evaluable` | a check no resolved run can evaluate |
 | `no-observation` | a check some run can evaluate, with no observation at all |
@@ -748,7 +806,10 @@ the evidence file exist). A fact edited or retracted after the build, a fact add
 a missing run folder makes that status **`stale`**. A run **registered after the build**, a run
 **removed**, or an **edited (or missing) config, claims or reasons file** makes **every** status
 of the build stale. A build made before inputs were recorded is stale too. The config file is
-found through the path `kb build` recorded in the corpus config (`kb_config_path`); a build
+found through the path `kb build` recorded in the corpus config (`kb_config_path`, the
+absolute path as it was given, not resolved through symlinks, because the claims files are read
+relative to it as given; `kb_config_real_path` records the canonical path as well, so a
+symlinked config does not read as stale); a build
 given the config as bytes rather than a file cannot be re-read, so its config and claims files
 are not compared. A stale status is refused
 under `--require` / `require_status` whatever the status asked for, and printed as

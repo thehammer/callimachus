@@ -419,6 +419,10 @@ pub struct Outcome {
     /// (a review item: dispatch evidence from reader edges is never a
     /// contradiction).
     pub above: Option<u32>,
+    /// `table_count` only: the run's highest index is the count's last index.
+    /// A reader's edge to the last index can be a direct call rather than a
+    /// dispatch, so it is a review item and never supports the count.
+    pub last: Option<u32>,
 }
 
 /// Observations of one effect in one run, merged into one record.
@@ -739,14 +743,6 @@ fn eval_table(
         return Ok(Outcome::default());
     };
     let h = dr.highest as u64;
-    let obs = |effect, detail: String| Observation {
-        effect,
-        first: dr.frame,
-        last: dr.frame,
-        file: "edges.jsonl",
-        states: vec![],
-        detail,
-    };
     Ok(if h >= count {
         // An edge from a reader to a table target can be a direct call, not
         // a dispatch, and the edge data cannot tell which: reader edges alone
@@ -758,13 +754,8 @@ fn eval_table(
         }
     } else if h + 1 == count {
         Outcome {
-            observations: vec![obs(
-                Effect::Supports,
-                format!(
-                    "dispatch to the last index {h} of {count}, frame {}",
-                    dr.frame
-                ),
-            )],
+            observations: vec![],
+            last: Some(dr.highest),
             ..Outcome::default()
         }
     } else {

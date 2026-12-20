@@ -800,7 +800,15 @@ fn with_vector_f3(lab: &mut Lab) {
 async fn an_interrupt_landing_from_a_new_routine_leaves_the_entered_line_and_hash_alone() {
     let mut lab = Lab::new();
     with_vector_f3(&mut lab);
-    // F3 is called from F4 (the last instruction of its first block).
+    // F3 is called from F4 (the last instruction of its first block); the
+    // corpus has the static call, so the entering edge counts as one.
+    add_edge(
+        lab.db.as_ref(),
+        "w8",
+        &function_id(F4),
+        &function_id(F3),
+        "calls",
+    );
     lab.record(
         spec("r1b")
             .executes_in(1, &[0x3000, 0x4000], 20)

@@ -215,6 +215,7 @@ impl Snap {
                 })
                 .collect(),
             player_facing: r.player_facing,
+            player_facing_basis: vec![],
             states: r.states.clone(),
             first: None,
             entered_from: r

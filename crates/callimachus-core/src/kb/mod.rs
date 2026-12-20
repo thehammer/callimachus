@@ -5,6 +5,7 @@
 //! Corpus-kind neutral: an adapter supplies the [`CodeMap`]; everything else
 //! comes from facts, the static graph and registered run folders.
 
+pub mod about;
 pub mod build;
 pub mod checks;
 pub mod claims;

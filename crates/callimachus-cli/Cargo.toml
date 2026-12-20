@@ -37,5 +37,6 @@ tokio.workspace = true
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json"] }
 tempfile = "3"
+rusqlite.workspace = true
 sha2.workspace = true
 hex.workspace = true

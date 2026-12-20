@@ -22,6 +22,9 @@ use crate::types::ToolResult;
 /// Latest snapshot (and the one before) per corpus, keyed by `(seq, digest)`.
 pub type KbCache = Mutex<BTreeMap<String, ((i64, String), Arc<Loaded>)>>;
 
+/// The last staleness computed per corpus, with the key it was computed for.
+pub type KbStaleCache = Mutex<BTreeMap<String, (String, Staleness)>>;
+
 /// A loaded snapshot with its predecessor.
 #[derive(Debug)]
 pub struct Loaded {
@@ -49,8 +52,33 @@ impl QueryService {
     /// The staleness of a loaded build against the facts, runs, config and
     /// claims files as they are now. When it cannot be checked, every status
     /// is stale.
+    ///
+    /// Cached by the snapshot, the corrections and the modification times of
+    /// the run folders, config and claims files ([`crate::kb::fresh::staleness_key`]).
     fn kb_staleness(&self, corpus_id: &str, s: &Snapshot) -> Staleness {
-        crate::kb::fresh::staleness(self.backend().as_ref(), corpus_id, s).unwrap_or_else(|e| {
+        let db = self.backend();
+        let Ok(key) = crate::kb::fresh::staleness_key(db.as_ref(), corpus_id, s) else {
+            return Self::checked_staleness(db.as_ref(), corpus_id, s);
+        };
+        if let Some((k, stale)) = self.kb_stale_cache.lock().unwrap().get(corpus_id)
+            && *k == key
+        {
+            return stale.clone();
+        }
+        let stale = Self::checked_staleness(db.as_ref(), corpus_id, s);
+        self.kb_stale_cache
+            .lock()
+            .unwrap()
+            .insert(corpus_id.to_string(), (key, stale.clone()));
+        stale
+    }
+
+    fn checked_staleness(
+        db: &dyn crate::storage::StorageBackend,
+        corpus_id: &str,
+        s: &Snapshot,
+    ) -> Staleness {
+        crate::kb::fresh::staleness(db, corpus_id, s).unwrap_or_else(|e| {
             Staleness::all_stale(format!("staleness could not be checked: {e}"))
         })
     }

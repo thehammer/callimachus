@@ -107,6 +107,25 @@ pub struct TopicTag {
     pub basis: String,
 }
 
+/// Why a routine is player-facing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PfBasis {
+    /// `write`, `read`, `table` (a static edge to player-facing state),
+    /// `fact` (the routine itself is anchored to a player-facing topic) or
+    /// `callee` (called, within the propagation depth, by a player-facing
+    /// routine and touching state that has a topic).
+    pub kind: String,
+    pub topic: String,
+    /// The variable, table or calling routine behind it, as an entity id.
+    pub via: String,
+}
+
+impl PfBasis {
+    pub fn text(&self) -> String {
+        format!("{} {} ({})", self.kind, self.via, self.topic)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Routine {
     pub entity_id: String,
@@ -119,6 +138,9 @@ pub struct Routine {
     pub blocks: Vec<usize>,
     pub topics: Vec<TopicTag>,
     pub player_facing: bool,
+    /// Why the routine is player-facing (empty when it is not).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub player_facing_basis: Vec<PfBasis>,
     /// Named states in which any block was observed.
     pub states: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

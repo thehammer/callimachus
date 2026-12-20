@@ -560,12 +560,24 @@ fn player_facing_follows_the_configured_topics() {
     let s = topic_world().join(&[]);
     assert!(routine(&s, 0x1000).player_facing);
     assert!(routine(&s, 0x2000).player_facing);
-    assert!(!routine(&s, 0x3000).player_facing);
+    // gamma only reads a weapons variable: player-facing by read (K18.4),
+    // although a read confers no topic.
+    assert!(routine(&s, 0x3000).player_facing);
 }
 
 #[test]
 fn player_facing_static_only_blocks_are_listed_in_the_report_and_the_expansion() {
-    let s = topic_world().join_specs(&[run("r1").executes(&[0x1000, 0x100a], 10)]);
+    let mut w = topic_world();
+    // delta touches no state, so it is not player-facing.
+    w.code
+        .functions
+        .push(func(0x4000, "delta", &[(0x4000, 0x400f)], true));
+    w.code
+        .blocks
+        .as_mut()
+        .unwrap()
+        .push(blk(0x4000, 0x4000, 0x400f));
+    let s = w.join_specs(&[run("r1").executes(&[0x1000, 0x100a], 10)]);
     let text = report::report_text(&s, None, None);
     assert!(text.contains("player-facing static-only blocks"), "{text}");
     assert!(
@@ -582,8 +594,9 @@ fn player_facing_static_only_blocks_are_listed_in_the_report_and_the_expansion()
             ..Default::default()
         },
     );
-    // alpha's last block and both of beta; gamma is not player-facing.
-    assert_eq!(pf["total"], 3);
+    // alpha's last block, both of beta, and gamma's block (it reads a weapons
+    // variable, which makes it player-facing by read).
+    assert_eq!(pf["total"], 4);
     assert!(all["total"].as_u64().unwrap() > pf["total"].as_u64().unwrap());
     let starts: Vec<&str> = pf["items"]
         .as_array()
@@ -1335,4 +1348,269 @@ fn the_input_digest_changes_with_the_static_edges_and_the_address_mask() {
     assert_ne!(digest(&one, None), digest(&[edge("a", "calls", "c")], None));
     assert_ne!(base, digest(&[], Some(0xff_ffff)), "only the mask differs");
     assert_ne!(digest(&[], Some(0xff_ffff)), digest(&[], Some(0xff_fffe)));
+}
+
+// ── Player-facing by reads, writes, tables and callees (K18.4) ───────────────
+
+const NEEDS_REASON: &str = "needs a reason:";
+
+/// beta (0x2000) reads a per-shot target slot with topic "weapons" and never
+/// writes it. Its second block (the branch that aims) never runs.
+fn reader_world() -> World {
+    let mut w = World::new();
+    w.facts = vec![fact(
+        "var.target",
+        "variable",
+        Some("weapons"),
+        json!({"space": "wram", "address": "0xff0030"}),
+        &["toy:ram_ff0030"],
+    )];
+    w.edges = vec![edge("toy:0x2000", "reads", "toy:ram_ff0030")];
+    w.config = config(json!({"format": 1, "player_facing_topics": ["weapons"]}));
+    w
+}
+
+fn basis_of(r: &callimachus_core::kb::snapshot::Routine) -> Vec<(String, String)> {
+    r.player_facing_basis
+        .iter()
+        .map(|b| (b.kind.clone(), b.via.clone()))
+        .collect()
+}
+
+#[test]
+fn a_routine_that_only_reads_player_facing_state_is_player_facing_by_read() {
+    let s = reader_world().join(&[]);
+    let beta = routine(&s, 0x2000);
+    assert!(beta.player_facing);
+    assert_eq!(
+        basis_of(beta),
+        vec![("read".to_string(), "toy:ram_ff0030".to_string())]
+    );
+    assert!(beta.topics.is_empty(), "a read still confers no topic");
+    assert!(!routine(&s, 0x1000).player_facing);
+}
+
+#[test]
+fn a_never_run_branch_of_a_routine_that_reads_player_facing_state_needs_a_reason() {
+    // beta's first block runs, the aiming branch (0x2020) never does.
+    let s = reader_world().join_specs(&[run("r1").executes(&[0x2000], 10)]);
+
+    let text = report::report_text(&s, None, None);
+    assert!(
+        text.contains("player-facing static-only blocks: 1 in 1 routines"),
+        "{text}"
+    );
+    let needs = text
+        .split(NEEDS_REASON)
+        .nth(1)
+        .unwrap_or_else(|| panic!("no needs-a-reason line: {text}"));
+    assert!(needs.contains("0x002000 beta"), "{text}");
+    assert!(needs.contains("0x002020-0x00203f"), "{text}");
+    assert!(
+        needs.contains("player-facing by read toy:ram_ff0030 (weapons)"),
+        "the report says why: {text}"
+    );
+
+    let v = expand(&s, "blocks.needs-reason", &plain());
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["items"][0]["name"], "beta");
+    assert_eq!(v["items"][0]["start"], "0x002020");
+    assert_eq!(v["items"][0]["player_facing_basis"][0]["kind"], "read");
+    assert_eq!(
+        v["items"][0]["player_facing_basis"][0]["via"],
+        "toy:ram_ff0030"
+    );
+}
+
+#[test]
+fn the_basis_is_carried_in_the_routine_and_block_expansions() {
+    let s = reader_world().join_specs(&[run("r1").executes(&[0x2000], 10)]);
+    let reached = expand(&s, "routines.reached", &plain());
+    let item = &reached["items"][0];
+    assert_eq!(item["name"], "beta");
+    assert_eq!(item["player_facing"], true);
+    assert_eq!(item["player_facing_basis"][0]["kind"], "read");
+    assert_eq!(item["player_facing_basis"][0]["via"], "toy:ram_ff0030");
+    assert_eq!(item["player_facing_basis"][0]["topic"], "weapons");
+
+    let blocks = expand(&s, "blocks.static-only", &plain());
+    let b = blocks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["start"] == "0x002020")
+        .expect("beta's branch");
+    assert_eq!(b["player_facing_basis"][0]["kind"], "read");
+}
+
+#[test]
+fn a_write_to_player_facing_state_gives_a_write_basis() {
+    let mut w = reader_world();
+    w.edges = vec![edge("toy:0x2000", "writes", "toy:ram_ff0030")];
+    let s = w.join(&[]);
+    let beta = routine(&s, 0x2000);
+    assert!(beta.player_facing);
+    assert_eq!(
+        basis_of(beta),
+        vec![("write".to_string(), "toy:ram_ff0030".to_string())]
+    );
+}
+
+#[test]
+fn using_a_player_facing_table_gives_a_table_basis() {
+    let mut w = World::new();
+    w.facts = vec![fact(
+        "table.weapons",
+        "table",
+        Some("weapons"),
+        json!({"space": "rom", "address": "0x8000"}),
+        &["toy:tbl_8000"],
+    )];
+    w.edges = vec![edge("toy:0x3000", "uses_table", "toy:tbl_8000")];
+    w.config = config(json!({"format": 1, "player_facing_topics": ["weapons"]}));
+    let s = w.join(&[]);
+    assert_eq!(
+        basis_of(routine(&s, 0x3000)),
+        vec![("table".to_string(), "toy:tbl_8000".to_string())]
+    );
+}
+
+#[test]
+fn a_routine_touching_only_non_player_facing_topics_is_not_player_facing() {
+    let mut w = World::new();
+    w.facts = vec![fact(
+        "var.music",
+        "variable",
+        Some("audio"),
+        json!({"space": "wram", "address": "0xff0040"}),
+        &["toy:ram_ff0040"],
+    )];
+    w.edges = vec![
+        edge("toy:0x1000", "reads", "toy:ram_ff0040"),
+        edge("toy:0x2000", "writes", "toy:ram_ff0040"),
+    ];
+    w.config = config(json!({"format": 1, "player_facing_topics": ["weapons"]}));
+    let s = w.join(&[]);
+    for r in &s.routines {
+        assert!(!r.player_facing, "{}", r.name);
+        assert!(r.player_facing_basis.is_empty(), "{}", r.name);
+    }
+}
+
+/// Chain: beta (reads the weapons slot) -> alpha -> gamma -> delta, each of
+/// which touches a variable whose topic is not player-facing; eps is called
+/// by beta but touches nothing; zeta touches the misc variable and nobody
+/// calls it.
+fn callee_world() -> World {
+    let mut w = reader_world();
+    w.code.functions.extend([
+        func(0x4000, "delta", &[(0x4000, 0x400f)], true),
+        func(0x5000, "eps", &[(0x5000, 0x500f)], true),
+        func(0x6000, "zeta", &[(0x6000, 0x600f)], true),
+    ]);
+    w.facts.push(fact(
+        "var.misc",
+        "variable",
+        Some("misc"),
+        json!({"space": "wram", "address": "0xff0050"}),
+        &["toy:ram_ff0050"],
+    ));
+    w.edges.extend([
+        edge("toy:0x2000", "calls", "toy:0x1000"),
+        edge("toy:0x1000", "calls", "toy:0x3000"),
+        edge("toy:0x3000", "calls", "toy:0x4000"),
+        edge("toy:0x2000", "calls", "toy:0x5000"),
+        edge("toy:0x1000", "reads", "toy:ram_ff0050"),
+        edge("toy:0x3000", "writes", "toy:ram_ff0050"),
+        edge("toy:0x4000", "reads", "toy:ram_ff0050"),
+        edge("toy:0x6000", "reads", "toy:ram_ff0050"),
+    ]);
+    w
+}
+
+#[test]
+fn a_callee_of_a_player_facing_routine_that_touches_any_topic_is_player_facing() {
+    let s = callee_world().join(&[]);
+    let alpha = routine(&s, 0x1000);
+    assert!(alpha.player_facing);
+    assert_eq!(
+        basis_of(alpha),
+        vec![("callee".to_string(), "toy:0x2000".to_string())],
+        "one call away: via is the caller"
+    );
+    let gamma = routine(&s, 0x3000);
+    assert!(gamma.player_facing, "two calls away still counts");
+    assert_eq!(
+        basis_of(gamma),
+        vec![("callee".to_string(), "toy:0x1000".to_string())]
+    );
+}
+
+#[test]
+fn player_facing_does_not_spread_three_calls_away() {
+    let s = callee_world().join(&[]);
+    assert!(
+        !routine(&s, 0x4000).player_facing,
+        "delta is three calls from beta"
+    );
+}
+
+#[test]
+fn a_callee_touching_no_topic_state_and_an_uncalled_toucher_are_not_player_facing() {
+    let s = callee_world().join(&[]);
+    assert!(
+        !routine(&s, 0x5000).player_facing,
+        "called by a player-facing routine but touches no state"
+    );
+    assert!(
+        !routine(&s, 0x6000).player_facing,
+        "touches topic'd state but nobody player-facing calls it"
+    );
+}
+
+// ── Vector targets: interrupt or call (#98 leftovers) ────────────────────────
+
+/// beta (0x2000) is a vector target. alpha's instruction 0x1004 is in the
+/// middle of its first block; 0x1008 is that block's last instruction.
+fn vector_world(call_edges: &[(&str, &str)]) -> World {
+    let mut w = World::new();
+    w.code.functions[1].vector = true;
+    w.edges = call_edges
+        .iter()
+        .map(|(a, b)| edge(a, "calls", b))
+        .collect();
+    w
+}
+
+#[test]
+fn a_vector_target_entered_from_a_routine_with_a_static_call_to_it_is_called() {
+    let w = vector_world(&[("toy:0x1000", "toy:0x2000")]);
+    let s = w.join_specs(&[run("r1").executes(&[0x1000], 5).edge(0x1004, 0x2000, 11)]);
+    let beta = routine(&s, 0x2000);
+    assert_eq!(beta.entered_by, vec![0x1000]);
+    assert!(!beta.entered_by_interrupt);
+}
+
+#[test]
+fn a_vector_target_entered_from_a_routine_with_no_static_call_to_it_is_an_interrupt() {
+    // The corpus has calls edges (gamma calls beta), none from alpha.
+    let w = vector_world(&[("toy:0x3000", "toy:0x2000")]);
+    for from in [0x1004, 0x1008] {
+        let s = w.join_specs(&[run("r1").executes(&[0x1000], 5).edge(from, 0x2000, 11)]);
+        let beta = routine(&s, 0x2000);
+        assert!(beta.entered_by.is_empty(), "from {from:#x}");
+        assert!(beta.entered_by_interrupt, "from {from:#x}");
+    }
+}
+
+#[test]
+fn without_any_calls_edge_the_instruction_rule_still_decides() {
+    let w = vector_world(&[]);
+    let mid = w.join_specs(&[run("r1").executes(&[0x1000], 5).edge(0x1004, 0x2000, 11)]);
+    assert!(routine(&mid, 0x2000).entered_by_interrupt);
+    assert!(routine(&mid, 0x2000).entered_by.is_empty());
+
+    let last = w.join_specs(&[run("r1").executes(&[0x1000], 5).edge(0x1008, 0x2000, 11)]);
+    assert_eq!(routine(&last, 0x2000).entered_by, vec![0x1000]);
+    assert!(!routine(&last, 0x2000).entered_by_interrupt);
 }

@@ -89,6 +89,21 @@ pub enum KbRunsCommand {
     Remove { corpus_id: String, run_id: String },
 }
 
+impl KbCommand {
+    /// True when the command only reads the store (`seeds` writes a file, not
+    /// the store).
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            KbCommand::Runs(KbRunsCommand::List { .. })
+            | KbCommand::Report { .. }
+            | KbCommand::Show { .. }
+            | KbCommand::Fact { .. }
+            | KbCommand::Seeds { .. } => true,
+            KbCommand::Runs(_) | KbCommand::Build { .. } => false,
+        }
+    }
+}
+
 pub fn run(cmd: KbCommand, db_arc: Arc<dyn StorageBackend>) -> Result<()> {
     let db = db_arc.as_ref();
     let text = match cmd {
@@ -420,16 +435,53 @@ pub fn show_cmd(
     }
 }
 
-/// `kb seeds`: writes the file, or nothing when there is no hidden code.
+/// `about`: the routine and block holding an address, from the latest build.
+pub fn about_cmd(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    address: &str,
+    json: bool,
+) -> Result<String> {
+    let (s, _) = latest(db, corpus_id)?;
+    let addr = callimachus_core::corrections::address::parse_address(address)
+        .with_context(|| format!("{address:?} is not an address"))?;
+    let hit = callimachus_core::kb::about::about(&s, addr)
+        .with_context(|| format!("no routine holds {address}"))?;
+    Ok(if json {
+        format!("{}\n", serde_json::to_string_pretty(&hit.to_json())?)
+    } else {
+        hit.to_text()
+    })
+}
+
+/// `kb seeds`: writes the cumulative seeds file. When `out` already holds the
+/// seeds of earlier rounds, they are kept and the new hidden regions are added,
+/// so `decompile --seeds` converges. Stop when a round adds no seed, or only
+/// failed ones (see `docs/knowledge-base.md`).
 pub fn seeds_cmd(db: &dyn StorageBackend, corpus_id: &str, out: &Path) -> Result<String> {
     let (s, _) = latest(db, corpus_id)?;
-    match report::seeds(&s) {
-        None => Ok("no hidden code to seed (regions inside a routine range are review items); no seeds file written\n".into()),
-        Some(v) => {
-            let n = v["seeds"].as_array().map_or(0, Vec::len);
-            std::fs::write(out, format!("{}\n", serde_json::to_string_pretty(&v)?))
-                .with_context(|| format!("writing {}", out.display()))?;
-            Ok(format!("wrote {n} seeds to {}\n", out.display()))
-        }
+    let prior: Option<serde_json::Value> = match std::fs::read_to_string(out) {
+        Ok(text) => Some(
+            serde_json::from_str(&text)
+                .with_context(|| format!("{} is not a code-seeds file", out.display()))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", out.display())),
+    };
+    let Some(m) = report::merge_seeds(&s, prior.as_ref()) else {
+        return Ok("no hidden code to seed (regions inside a routine range are review items); no seeds file written\n".into());
+    };
+    std::fs::write(out, format!("{}\n", serde_json::to_string_pretty(&m.file)?))
+        .with_context(|| format!("writing {}", out.display()))?;
+    let mut msg = format!(
+        "wrote {} seeds to {} ({} new this round, {} could not be made a routine)\n",
+        m.active,
+        out.display(),
+        m.new,
+        m.failed
+    );
+    if m.new == 0 {
+        msg.push_str("no new seeds: the loop has converged, stop\n");
     }
+    Ok(msg)
 }
