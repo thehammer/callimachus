@@ -384,16 +384,34 @@ fn mcp_and_serve_open_the_store_read_only_on_both_journal_modes() {
         let store = current_store(root.path(), wal);
         let dir = store.parent().unwrap();
         let before = dir_state(dir);
+        // The servers never open `immutable`, so SQLite may add a `-shm`
+        // file; the store itself must stay byte-identical.
+        let store_only = |d: &Path| -> Vec<_> {
+            dir_state(d)
+                .into_iter()
+                .filter(|s| s.0 == "current.pinakes")
+                .collect()
+        };
+        let before_store = store_only(dir);
 
         // The MCP server reads stdin; with it closed the server ends.
         let (_, t) = run_for(root.path(), &store, &["mcp"], 20);
         assert!(!t.contains("calli migrate"), "wal={wal} mcp: {t}");
-        assert_eq!(dir_state(dir), before, "wal={wal}: mcp changed the store");
+        assert_eq!(
+            store_only(dir),
+            before_store,
+            "wal={wal}: mcp changed the store"
+        );
 
         // The HTTP server runs until killed.
         let (exited, t) = run_for(root.path(), &store, &["serve", "--port", "0"], 3);
         assert!(!exited, "wal={wal} serve exited early: {t}");
-        assert_eq!(dir_state(dir), before, "wal={wal}: serve changed the store");
+        assert_eq!(
+            store_only(dir),
+            before_store,
+            "wal={wal}: serve changed the store"
+        );
+        let _ = &before;
     }
 }
 

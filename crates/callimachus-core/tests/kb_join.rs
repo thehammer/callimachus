@@ -1497,10 +1497,9 @@ fn a_routine_touching_only_non_player_facing_topics_is_not_player_facing() {
     }
 }
 
-/// Chain: beta (reads the weapons slot) -> alpha -> gamma -> delta, each of
-/// which touches a variable whose topic is not player-facing; eps is called
-/// by beta but touches nothing; zeta touches the misc variable and nobody
-/// calls it.
+/// beta (reads the weapons slot) calls alpha, which calls gamma; alpha and gamma
+/// touch only misc state. eps is called by beta and touches nothing; zeta
+/// touches misc state and nobody calls it.
 fn callee_world() -> World {
     let mut w = reader_world();
     w.code.functions.extend([
@@ -1529,15 +1528,15 @@ fn callee_world() -> World {
 }
 
 #[test]
-fn a_callee_touching_only_non_player_facing_topics_is_not_player_facing() {
-    // alpha (called by beta, which reads the weapons slot) and gamma (called by
-    // alpha) touch only `misc` state, and `misc` is not player-facing.
+fn only_a_direct_read_write_table_or_fact_makes_a_routine_player_facing() {
     let s = callee_world().join(&[]);
     assert!(
         routine(&s, 0x2000).player_facing,
         "beta reads weapons state"
     );
-    for addr in [0x1000, 0x3000] {
+    // Called (directly or not) by a player-facing routine, touching only misc
+    // state or nothing: not player-facing.
+    for addr in [0x1000, 0x3000, 0x4000, 0x5000, 0x6000] {
         let r = routine(&s, addr);
         assert!(!r.player_facing, "{}", r.name);
         assert!(r.player_facing_basis.is_empty(), "{}", r.name);
@@ -1545,9 +1544,8 @@ fn a_callee_touching_only_non_player_facing_topics_is_not_player_facing() {
 }
 
 #[test]
-fn a_callee_of_a_player_facing_routine_that_touches_player_facing_state_is_player_facing() {
+fn a_routine_touching_player_facing_state_is_player_facing_whoever_calls_it() {
     let mut w = callee_world();
-    // alpha now also writes the weapons slot.
     w.edges.push(edge("toy:0x1000", "writes", "toy:ram_ff0030"));
     let s = w.join(&[]);
     let alpha = routine(&s, 0x1000);
@@ -1556,34 +1554,11 @@ fn a_callee_of_a_player_facing_routine_that_touches_player_facing_state_is_playe
         alpha
             .player_facing_basis
             .iter()
-            .all(|b| b.topic == "weapons"),
+            .all(|b| b.topic == "weapons" && b.kind != "callee"),
         "{:?}",
         alpha.player_facing_basis
     );
-    // gamma, two calls from beta, still touches only misc state.
     assert!(!routine(&s, 0x3000).player_facing);
-}
-
-#[test]
-fn player_facing_does_not_spread_three_calls_away() {
-    let s = callee_world().join(&[]);
-    assert!(
-        !routine(&s, 0x4000).player_facing,
-        "delta is three calls from beta"
-    );
-}
-
-#[test]
-fn a_callee_touching_no_topic_state_and_an_uncalled_toucher_are_not_player_facing() {
-    let s = callee_world().join(&[]);
-    assert!(
-        !routine(&s, 0x5000).player_facing,
-        "called by a player-facing routine but touches no state"
-    );
-    assert!(
-        !routine(&s, 0x6000).player_facing,
-        "touches topic'd state but nobody player-facing calls it"
-    );
 }
 
 // ── Topic filters find routines that only read player-facing state ───────────
@@ -1696,6 +1671,25 @@ fn the_config_parses_player_facing_exempt_fact_ids() {
     let c = config(json!({"format": 1, "player_facing_exempt": ["var.timer"]}));
     assert_eq!(c.player_facing_exempt, vec!["var.timer".to_string()]);
     assert!(no_config().player_facing_exempt.is_empty());
+}
+
+#[test]
+fn an_exempt_id_that_is_unknown_or_not_a_variable_fact_is_a_config_error() {
+    let parse = |ids: Value| {
+        KbConfig::parse(
+            json!({"format": 1, "player_facing_exempt": ids})
+                .to_string()
+                .as_bytes(),
+            "kb.json",
+            &|id| id == "var.timer",
+        )
+    };
+    assert!(parse(json!(["var.timer"])).is_ok());
+    for bad in ["var.nope", "table.t"] {
+        let e = parse(json!(["var.timer", bad])).unwrap_err();
+        assert_eq!(e.path, "$.player_facing_exempt[1]");
+        assert!(e.reason.contains(bad) && e.reason.contains("variable fact"));
+    }
 }
 
 #[test]

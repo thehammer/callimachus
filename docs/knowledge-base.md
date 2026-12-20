@@ -110,7 +110,8 @@ A local JSON file passed to `calli kb build --config`:
 - `player_facing_topics`: routines with any of these topics are player-facing.
 - `player_facing_exempt` (optional): variable fact ids whose reads and writes never make a
   routine player-facing, for widely shared state such as a global timer. The report lists them
-  as `exempted from player-facing`.
+  as `exempted from player-facing`. An id that is unknown or is not a variable fact is a
+  config error.
 - `program_spaces` (optional, default `["rom"]`): fact address spaces that lie in the program
   image, for the byte classes below.
 - `states`: named states. `any` is reserved (observed in any state); names must be unique.
@@ -222,15 +223,12 @@ That includes a routine that only reads the state (a weapon routine that reads a
 slot but never writes it). The evidence run format records no variable reads, so only the
 static `reads`, `writes` and `uses_table` edges count.
 
-It also covers **callees**: a routine called (`calls` edge), directly or through one more
-call (depth 2, `PF_CALLEE_DEPTH`), by a player-facing routine is player-facing when it touches
-state of a **player-facing** topic, read, write or table (state of a topic that is not
-player-facing, or of an exempted variable, does not count). The spread stops at two hops from a routine
-that touches player-facing state itself, so a helper shared across the program does not turn
-everything player-facing.
+Only a **direct** read, write, table or fact makes a routine player-facing. A callee that touches
+player-facing state is player-facing on its own account, and a routine that only calls one is
+not.
 
 Every player-facing routine records its **basis**: one entry per reason, `write`, `read`,
-`table`, `fact` or `callee`, with the topic and the variable, table or calling routine behind
+`table` or `fact`, with the topic and the variable or table behind
 it. `kb show` (`routines.*`, `blocks.*`) and the report print it as
 `(player-facing by read rom:RAM_ff0010 (weapons))`, and the JSON carries
 `player_facing_basis`, so a reviewer can see why a routine is listed. The `topics` list is by
@@ -424,7 +422,7 @@ disappeared). The first build prints `changed: first build`.
 |---|---|
 | `routines.reached`, `routines.static-only`, `routines.unreached`, `routines.without-c` | routines (`--topic`, `--player-facing` filter); `unreached` = static-only with a reason |
 | `blocks.static-only` | static-only blocks with their routine and reason (`--topic`, `--player-facing`) |
-| `blocks.needs-reason` | static-only blocks of player-facing routines without a `shown` or `waiver` reason (`--basis write,table,read,callee,fact` keeps routines player-facing by one of those bases) |
+| `blocks.needs-reason` | static-only blocks of player-facing routines without a `shown` or `waiver` reason (`--basis write,table,read,fact` keeps routines player-facing by one of those bases) |
 | `claims`, `claims.verified`, `claims.inferred`, `claims.contradicted`, `claims.open` | claims with status, check and evidence, contradicted first; `claims` also lists the routine statuses in scope |
 | `claims.changed` | claims whose status changed since the previous build |
 | `claims.external` | `external` claims |
@@ -453,8 +451,11 @@ A seed the decompiler could not make a routine is marked `"failed": true` in the
 proposed again, even if a region still points there. `kb seeds --out FILE --failed-from
 MANIFEST` does the marking for you: it reads the failed targets of the decompile manifest (the
 addresses in its `failed` or `failed_targets` list, as strings or objects with an `address` or
-`target`) and marks those seeds. When no seed is left active, no seeds file is written (the
-decompiler refuses an empty one) and the command says so.
+`target`) and marks those seeds. When no seed is left active, the file is still
+written, with an empty `seeds` list and the `failed` entries, and the command exits non-zero
+with a message saying every seed failed. The decompiler refuses a seeds file whose `seeds` list
+is empty, so the loop stops there; and a stale earlier file can no longer feed the failed seeds
+to it again.
 
 The loop: build, `kb seeds --out seeds.json`, `decompile --seeds seeds.json`, re-index, rebuild
 with the same runs, and repeat. **Stop** when a round adds no new seed, or only failed ones;

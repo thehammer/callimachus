@@ -697,7 +697,7 @@ fn seeds_with_nothing_new_say_the_loop_has_converged_and_keep_the_round() {
 }
 
 #[test]
-fn when_every_seed_failed_no_seeds_file_is_written_and_the_old_one_is_kept() {
+fn when_every_seed_failed_the_file_is_rewritten_with_no_seeds_and_the_command_fails() {
     let f = Fixture::new();
     runs_add(&f.db, CORP, &[f.run(&hidden_code())]).unwrap();
     build_cmd(&f.db, CORP, &f.config()).unwrap();
@@ -708,17 +708,14 @@ fn when_every_seed_failed_no_seeds_file_is_written_and_the_old_one_is_kept() {
     let mut v = read_seeds(&out);
     v["seeds"][0]["failed"] = json!(true);
     std::fs::write(&out, v.to_string()).unwrap();
-    let before = std::fs::read(&out).unwrap();
 
     // The region still points at 0x1800.
-    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
-    assert!(msg.contains("could not be made a routine"), "{msg}");
-    assert!(msg.contains("no seeds file written"), "{msg}");
-    assert_eq!(
-        std::fs::read(&out).unwrap(),
-        before,
-        "the decompiler refuses an empty seeds file, so the file is left alone"
-    );
+    let err = seeds_cmd(&f.db, CORP, &out, None).unwrap_err().to_string();
+    assert!(err.contains("could not be made a routine"), "{err}");
+    assert!(err.contains("empty"), "{err}");
+    let v = read_seeds(&out);
+    assert!(v["seeds"].as_array().unwrap().is_empty(), "{v}");
+    assert!(seed(&v, "failed", "0x001800").is_some(), "{v}");
 }
 
 /// Two hidden regions (0x1800, 0x1900) and a seeds file proposing both.
@@ -782,14 +779,17 @@ fn failed_from_is_not_proposed_again_on_the_next_round() {
 }
 
 #[test]
-fn failed_from_with_every_seed_failed_writes_nothing_and_says_so() {
+fn failed_from_with_every_seed_failed_empties_the_seeds_and_fails() {
     let (f, out) = two_seeds();
-    let before = std::fs::read(&out).unwrap();
     let m = manifest(&f, json!({"failed": ["0x001800", {"address": "0x001900"}]}));
-    let msg = seeds_cmd(&f.db, CORP, &out, Some(&m)).unwrap();
-    assert!(msg.contains("could not be made a routine"), "{msg}");
-    assert!(msg.contains("no seeds file written"), "{msg}");
-    assert_eq!(std::fs::read(&out).unwrap(), before);
+    let err = seeds_cmd(&f.db, CORP, &out, Some(&m))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("could not be made a routine"), "{err}");
+    let v = read_seeds(&out);
+    assert!(v["seeds"].as_array().unwrap().is_empty(), "{v}");
+    assert!(seed(&v, "failed", "0x001800").is_some(), "{v}");
+    assert!(seed(&v, "failed", "0x001900").is_some(), "{v}");
 }
 
 #[test]

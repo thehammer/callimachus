@@ -126,7 +126,7 @@ impl ReloadState {
 
         let path = std::path::Path::new(new_path);
         let backend: Arc<dyn StorageBackend> = Arc::new(
-            SqliteBackend::open_read_only(path)
+            SqliteBackend::open_read_only_live(path)
                 .with_context(|| format!("opening pinakes at {new_path}"))?,
         );
 

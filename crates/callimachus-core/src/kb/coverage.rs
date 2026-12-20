@@ -1297,20 +1297,13 @@ fn topic_maps<'a>(input: &'a JoinInput) -> (TopicMap<'a>, TopicMap<'a>) {
     (topics_of_entity, edge_topics)
 }
 
-/// How many `calls` hops player-facing status spreads from a routine that
-/// touches player-facing state. Bounded so it stays a hint about the code
-/// around the state, not a reachability closure of the whole program.
-pub const PF_CALLEE_DEPTH: usize = 2;
-
 /// Why each routine is player-facing, by entity id.
 ///
 /// A routine is player-facing when it reads, writes or uses a table of a
 /// variable or table whose fact has a player-facing topic, or is itself
-/// anchored to such a topic. Callees of those routines, up to
-/// [`PF_CALLEE_DEPTH`] `calls` hops away, are player-facing too when they
-/// touch state of a player-facing topic (read, write or table), because the
-/// helper that a player-facing routine calls to work on state belongs to the
-/// same feature. State of a variable listed in `player_facing_exempt` counts
+/// anchored to such a topic. Only a direct read, write, table or fact makes a
+/// routine player-facing; a callee that touches such state qualifies on its
+/// own, and a routine that merely calls one does not. State of a variable listed in `player_facing_exempt` counts
 /// for nothing.
 fn player_facing_basis(
     input: &JoinInput,
@@ -1318,9 +1311,6 @@ fn player_facing_basis(
 ) -> BTreeMap<String, Vec<PfBasis>> {
     let pf = &input.config.player_facing_topics;
     let mut basis: BTreeMap<String, BTreeSet<PfBasis>> = BTreeMap::new();
-    // Routine → a player-facing topic of state it touches.
-    let mut touches: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut calls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let exempt: BTreeSet<&str> = input
         .facts
         .iter()
@@ -1340,13 +1330,6 @@ fn player_facing_basis(
         }
     }
     for e in input.edges {
-        if e.kind == "calls" {
-            calls
-                .entry(e.from.as_str())
-                .or_default()
-                .push(e.to.as_str());
-            continue;
-        }
         let kind = match e.kind.as_str() {
             "reads" => "read",
             "writes" => "write",
@@ -1360,41 +1343,11 @@ fn player_facing_basis(
             continue;
         };
         for t in ts.iter().filter(|t| pf.iter().any(|p| p == *t)) {
-            touches.entry(e.from.as_str()).or_insert(t);
             basis.entry(e.from.clone()).or_default().insert(PfBasis {
                 kind: kind.to_string(),
                 topic: t.to_string(),
                 via: e.to.clone(),
             });
-        }
-    }
-    let direct: Vec<String> = basis.keys().cloned().collect();
-    for start in &direct {
-        let mut frontier = vec![start.as_str()];
-        let mut seen: BTreeSet<&str> = BTreeSet::from([start.as_str()]);
-        for _ in 0..PF_CALLEE_DEPTH {
-            let mut next = Vec::new();
-            for caller in frontier {
-                for &callee in calls.get(caller).into_iter().flatten() {
-                    if !seen.insert(callee) {
-                        continue;
-                    }
-                    next.push(callee);
-                    if !direct.iter().any(|d| d == callee)
-                        && let Some(&topic) = touches.get(callee)
-                    {
-                        basis
-                            .entry(callee.to_string())
-                            .or_default()
-                            .insert(PfBasis {
-                                kind: "callee".to_string(),
-                                topic: topic.to_string(),
-                                via: caller.to_string(),
-                            });
-                    }
-                }
-            }
-            frontier = next;
         }
     }
     basis

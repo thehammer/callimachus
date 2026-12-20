@@ -114,7 +114,7 @@ pub struct ExpandOptions {
     pub topic: Option<String>,
     pub player_facing: bool,
     /// `blocks.needs-reason` only: keep routines with one of these basis
-    /// kinds (`write`, `table`, `read`, `callee`, `fact`); empty keeps all.
+    /// kinds (`write`, `table`, `read`, `fact`); empty keeps all.
     pub basis: Vec<String>,
     pub limit: Option<usize>,
 }

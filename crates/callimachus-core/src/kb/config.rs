@@ -105,6 +105,16 @@ impl KbConfig {
         };
         let player_facing_topics = strings("player_facing_topics")?;
         let player_facing_exempt = strings("player_facing_exempt")?;
+        for (i, id) in player_facing_exempt.iter().enumerate() {
+            if !is_variable(id) {
+                return Err(fail(
+                    &format!("$.player_facing_exempt[{i}]"),
+                    format!(
+                        "`{id}` is not a variable fact (unknown id, or a fact of another kind)"
+                    ),
+                ));
+            }
+        }
         let claims = strings("claims")?;
         let reasons = match obj.get("reasons") {
             None | Some(Value::Null) => None,

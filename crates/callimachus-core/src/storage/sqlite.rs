@@ -55,6 +55,14 @@ impl SqliteBackend {
         })
     }
 
+    /// Open for reading in a long-lived process over a store that may be
+    /// rebuilt meanwhile (see [`Database::open_read_only_live`]).
+    pub fn open_read_only_live(path: &Path) -> Result<Self> {
+        Ok(Self {
+            db: Arc::new(Mutex::new(Database::open_read_only_live(path)?)),
+        })
+    }
+
     /// Open an in-memory database. Useful for tests.
     pub fn open_in_memory() -> Result<Self> {
         Ok(Self {

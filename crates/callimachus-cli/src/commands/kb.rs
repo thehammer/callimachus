@@ -49,7 +49,7 @@ pub enum KbCommand {
         #[arg(long)]
         player_facing: bool,
         /// With `blocks.needs-reason`: only routines player-facing by one of
-        /// these bases (write, table, read, callee, fact), comma-separated.
+        /// these bases (write, table, read, fact), comma-separated.
         #[arg(long, value_delimiter = ',')]
         basis: Vec<String>,
         #[arg(long)]
@@ -495,14 +495,19 @@ pub fn seeds_cmd(
     let Some(m) = report::merge_seeds(&s, prior.as_ref(), &newly_failed) else {
         return Ok("no hidden code to seed (regions inside a routine range are review items); no seeds file written\n".into());
     };
-    if m.active == 0 {
-        return Ok(format!(
-            "every seed could not be made a routine ({} failed); no seeds file written, the loop has converged, stop\n",
-            m.failed
-        ));
-    }
+    // Write the file even when no seed is left, so a stale earlier file cannot
+    // feed failed seeds to the decompiler again.
     std::fs::write(out, format!("{}\n", serde_json::to_string_pretty(&m.file)?))
         .with_context(|| format!("writing {}", out.display()))?;
+    if m.active == 0 {
+        bail!(
+            "every seed could not be made a routine ({} failed); wrote {} with an empty `seeds` list and the failed entries, \
+             so the loop has converged, stop. The decompiler refuses a seeds file with an empty list, which is what stops it \
+             from running on these seeds again",
+            m.failed,
+            out.display()
+        );
+    }
     let mut msg = format!(
         "wrote {} seeds to {} ({} new this round, {} could not be made a routine)\n",
         m.active,

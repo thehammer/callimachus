@@ -85,7 +85,19 @@ impl Database {
     /// schema is refused with a message naming `calli migrate`; the file is
     /// never upgraded as a side effect of reading it.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let conn = Self::connect_read_only(path)?;
+        Self::open_read_only_with(path, false)
+    }
+
+    /// Like [`Database::open_read_only`], for a long-lived process (the MCP
+    /// and HTTP servers) over a store that may be rebuilt while it runs. It
+    /// never opens `immutable`, so each query sees the newest committed
+    /// snapshot; SQLite may create a `-shm` file next to the store.
+    pub fn open_read_only_live(path: &Path) -> Result<Self> {
+        Self::open_read_only_with(path, true)
+    }
+
+    fn open_read_only_with(path: &Path, live: bool) -> Result<Self> {
+        let conn = Self::connect_read_only(path, live)?;
         let found = Self::schema_version_of(&conn)?;
         let latest = latest_schema_version();
         if found < latest {
@@ -103,24 +115,22 @@ impl Database {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Self::connect_read_only(path)?;
+        let conn = Self::connect_read_only(path, false)?;
         Self::schema_version_of(&conn).map(Some)
     }
 
-    /// A read-only connection that leaves no side files. A WAL-mode store
-    /// whose `-wal` file is absent or empty has nothing to replay, so it opens
-    /// `immutable` and SQLite creates no `-wal`/`-shm`. When a non-empty
-    /// `-wal` exists (a live writer, or an unclean exit), the connection opens
-    /// plain read-only so the unmerged pages stay visible.
-    fn connect_read_only(path: &Path) -> Result<Connection> {
+    /// A read-only connection. A one-shot read (`live` false) of a store with
+    /// no `-wal` file at all opens `immutable`, so SQLite creates no side
+    /// files. Any `-wal` file, even an empty one, may belong to a writer, and
+    /// a long-lived (`live`) reader must see later commits: both open plain
+    /// read-only, where SQLite may create a `-shm` file.
+    fn connect_read_only(path: &Path, live: bool) -> Result<Connection> {
         use rusqlite::OpenFlags;
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
-        let has_wal = std::fs::metadata(&wal)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
+        let has_wal = std::path::Path::new(&wal).exists();
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        if has_wal {
+        if live || has_wal {
             return Ok(Connection::open_with_flags(path, flags)?);
         }
         let uri = format!("file:{}?immutable=1", uri_encode(&path.to_string_lossy()));
@@ -416,6 +426,57 @@ mod tests {
         );
         drop(reader);
         assert_eq!(corpus_count(&writer), 1, "the writer is unharmed");
+    }
+
+    #[test]
+    fn a_live_read_only_handle_sees_a_snapshot_written_after_it_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = closed_store(&dir.path().join("live"), true);
+        let server = Database::open_read_only_live(&path).unwrap();
+        assert_eq!(corpus_count(&server), 1);
+
+        // A rebuild through a separate connection while the server is up.
+        let writer = Database::open(&path).unwrap();
+        writer
+            .conn()
+            .execute(
+                "INSERT INTO corpora (id, name, kind, source, created_at)
+                 VALUES ('new', 'New', 'code', '/y', 't')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(corpus_count(&server), 2, "next query sees the new head");
+
+        writer
+            .conn()
+            .execute("DELETE FROM corpora WHERE id = 'new'", [])
+            .unwrap();
+        writer
+            .conn()
+            .pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .ok();
+        assert_eq!(corpus_count(&server), 1, "and again after a checkpoint");
+    }
+
+    #[test]
+    fn an_empty_wal_file_is_treated_as_a_possible_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = closed_store(&dir.path().join("emptywal"), true);
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::write(&wal, b"").unwrap();
+        // Not opened immutable: a later commit by a writer is visible.
+        let reader = Database::open_read_only(&path).unwrap();
+        let writer = Database::open(&path).unwrap();
+        writer
+            .conn()
+            .execute(
+                "INSERT INTO corpora (id, name, kind, source, created_at)
+                 VALUES ('n2', 'N', 'code', '/z', 't')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(corpus_count(&reader), 2);
     }
 
     #[test]

@@ -390,7 +390,7 @@ pub static TOOL_LIST: Lazy<Vec<ToolDesc>> = Lazy::new(|| {
                     "expand": { "type": "string", "description": "Expansion key: claims, claims.verified, claims.inferred, claims.contradicted, claims.open, claims.changed, claims.external, claims.perturbed, review, routines.reached, routines.static-only, routines.unreached, routines.without-c, blocks.static-only, blocks.needs-reason, hidden, outside-image, mid-block, overlaps, executed-in-data, bytes.<class> (code, data-table, asset, fill, unreached, unclassified), runs, runs.unresolved, runs.poked." },
                     "topic": { "type": "string", "description": "Only routines (and their blocks) of this topic." },
                     "player_facing": { "type": "boolean", "description": "Only routines in player-facing topics (with expand)." },
-                    "basis": { "type": "array", "items": { "type": "string" }, "description": "With blocks.needs-reason: only routines player-facing by one of these bases (write, table, read, callee, fact)." },
+                    "basis": { "type": "array", "items": { "type": "string" }, "description": "With blocks.needs-reason: only routines player-facing by one of these bases (write, table, read, fact)." },
                     "limit": { "type": "integer", "description": "Max items in an expansion." }
                 },
                 "required": ["corpus_id"]

@@ -64,6 +64,10 @@ pub async fn run(
     let sweep = corpus.kind == "binary-export" && !opts.dry_run && opts.from_chunk.is_none();
     let mut produced: std::collections::HashSet<(String, String)> = Default::default();
 
+    // Locations of the chunks this run actually wrote (not skipped, not
+    // filtered out by the manifest).
+    let mut inserted_uris: std::collections::HashSet<String> = Default::default();
+
     let mut all_chunks = Vec::new();
     for source in &sources {
         let chunks = adapter.chunk(source).await?;
@@ -126,6 +130,9 @@ pub async fn run(
             }
 
             db.chunk_upsert(&chunk)?;
+            if sweep {
+                inserted_uris.insert(chunk.location.uri());
+            }
 
             // Write source_hash and history metadata.
             db.chunk_set_source_hash(&chunk.id, &source_hash)?;
@@ -147,7 +154,7 @@ pub async fn run(
     }
 
     if sweep {
-        sweep_stale_chunks(db.as_ref(), corpus, &produced)?;
+        sweep_stale_chunks(db.as_ref(), corpus, &produced, &inserted_uris)?;
     }
 
     Ok(stats)
@@ -156,11 +163,15 @@ pub async fn run(
 /// Remove the chunks a full pass over a snapshot source no longer produces.
 /// A chunk whose function is gone takes its entities and edges with it (the
 /// structure pass re-derives the rest from the chunks that remain); a chunk
-/// whose function was re-decompiled is replaced by its new content.
+/// whose function was re-decompiled is replaced by its new content, but only
+/// once the replacement was actually inserted in this run: under a change
+/// manifest that marks the file clean the new chunk is never written, and the
+/// old one stays.
 fn sweep_stale_chunks(
     db: &dyn StorageBackend,
     corpus: &Corpus,
     produced: &std::collections::HashSet<(String, String)>,
+    inserted_uris: &std::collections::HashSet<String>,
 ) -> anyhow::Result<()> {
     let produced_uris: std::collections::HashSet<&str> =
         produced.iter().map(|(_, u)| u.as_str()).collect();
@@ -172,8 +183,11 @@ fn sweep_stale_chunks(
         if produced_ids.contains(c.id.as_str()) {
             continue;
         }
-        if produced_uris.contains(c.location.uri().as_str()) {
-            replaced.push(c.id);
+        let uri = c.location.uri();
+        if produced_uris.contains(uri.as_str()) {
+            if inserted_uris.contains(&uri) {
+                replaced.push(c.id);
+            }
         } else {
             gone.push(c.id);
         }

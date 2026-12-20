@@ -1386,6 +1386,45 @@ async fn an_incremental_reindex_removes_nothing_when_the_function_list_did_not_c
 }
 
 #[tokio::test]
+async fn a_changed_chunk_the_manifest_marks_clean_keeps_its_old_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    index(dir.path(), db.clone(), Arc::new(BinExportAdapter::new())).await;
+    let old: Vec<String> = db
+        .chunk_list(CORP)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(old.len(), 3);
+
+    // The bundle's C text changed (so the chunk id would change), but the
+    // manifest says nothing is dirty: the replacement is never inserted, so
+    // the old chunk must not be swept.
+    write(
+        dir.path(),
+        "c/00001000.c",
+        "// FUN_00001000 decompiled again\nvoid FUN_00001000(void)\n{\n  RAM_ff0010 = 2;\n  return;\n}\n",
+    );
+    index_with_manifest(dir.path(), db.clone(), &[]).await;
+
+    let mut after: Vec<String> = db
+        .chunk_list(CORP)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let mut old = old;
+    old.sort();
+    after.sort();
+    assert_eq!(
+        after, old,
+        "no chunk lost while its replacement was skipped"
+    );
+}
+
+#[tokio::test]
 async fn the_corpus_overview_agrees_with_the_bundle_after_a_reindex() {
     use callimachus_core::QueryService;
     use callimachus_core::corrections::CorrectionsEngine;

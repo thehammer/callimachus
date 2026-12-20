@@ -27,8 +27,8 @@ use super::status::{ClaimsInput, LlmArtifacts, apply};
 /// Static edge kinds the build and queries use.
 pub const STATIC_EDGE_KINDS: [&str; 3] = ["reads", "writes", "uses_table"];
 
-/// Edge kinds the join reads: the static kinds plus `calls`, which spreads
-/// player-facing status to callees and says which entering edges are calls.
+/// Edge kinds the join reads: the static kinds plus `calls`, which says which
+/// entering edges are calls.
 const JOIN_EDGE_KINDS: [&str; 4] = ["reads", "writes", "uses_table", "calls"];
 
 /// The result of `kb build`.

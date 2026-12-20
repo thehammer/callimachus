@@ -111,12 +111,10 @@ pub struct TopicTag {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PfBasis {
     /// `write`, `read`, `table` (a static edge to player-facing state),
-    /// `fact` (the routine itself is anchored to a player-facing topic) or
-    /// `callee` (called, within the propagation depth, by a player-facing
-    /// routine and touching state of a player-facing topic).
+    /// `fact` (the routine itself is anchored to a player-facing topic).
     pub kind: String,
     pub topic: String,
-    /// The variable, table or calling routine behind it, as an entity id.
+    /// The variable, table or routine behind it, as an entity id.
     pub via: String,
 }
 
