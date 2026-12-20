@@ -54,6 +54,7 @@ fn func(address: u64, ranges: (u64, u64)) -> CodeFunction {
         address,
         ranges: vec![ranges],
         has_c: true,
+        vector: false,
     }
 }
 
@@ -746,4 +747,123 @@ async fn entering_sites_seen_earlier_by_a_new_run_leave_the_entered_line_and_has
     assert_eq!(lab.hashes(), hashes);
     assert!(lab.stale().is_empty());
     assert_eq!(lab.derive().await.calls, 0);
+}
+
+/// Twelve entering sites of F1: eight in F2 and four in F3. The recorded base run
+/// already enters it from F4 at frame 12. A cap of eight sites taken in frame
+/// order sees a different set of calling routines when the frame order changes.
+const SITES: [u64; 12] = [
+    0x2002, 0x2004, 0x2006, 0x2008, 0x200a, 0x200c, 0x200e, 0x2010, 0x3002, 0x3004, 0x3006, 0x3008,
+];
+
+#[tokio::test]
+async fn entering_the_same_sites_in_reversed_frame_order_leaves_the_entered_line_and_hash_alone() {
+    // The first recording meets the sites in order: the first eight by frame
+    // are the F4 site and seven of F2's, so F3 is not among them.
+    let mut first = spec("r0").executes_in(1, &[0x1000], 5);
+    for (i, &site) in SITES.iter().enumerate() {
+        first = first.edge(site, 0x1000, 100 + i as u64);
+    }
+    let lab = Lab::new();
+    assert!(lab.record(first).stored);
+    assert!(lab.derive().await.calls > 0);
+    let (hashes, block) = (lab.hashes(), lab.block(F1));
+    assert!(
+        block.contains("entered from routines: FUN_00002000 (0x002000), FUN_00003000 (0x003000), FUN_00004000 (0x004000)"),
+        "{block}"
+    );
+
+    // A new run enters at the same sites in the opposite order: the first
+    // eight by frame are now F3's four and four of F2's, so F4 is not among them.
+    let mut second = spec("r2").executes_in(1, &[0x1000], 5);
+    for (i, &site) in SITES.iter().rev().enumerate() {
+        second = second.edge(site, 0x1000, 1 + i as u64);
+    }
+    lab.record(second);
+
+    assert_eq!(lab.block(F1), block);
+    assert_eq!(lab.hashes(), hashes);
+    assert!(lab.stale().is_empty());
+    assert_eq!(lab.derive().await.calls, 0);
+}
+
+// ── interrupts are not calls ─────────────────────────────────────────────────
+
+/// F3 becomes a vector target. Its blocks are one block whose last instruction
+/// is 0x300e: an edge from 0x4004 (inside F4's first block) is an interrupt, one
+/// from 0x400e (that block's last instruction) is a call.
+fn with_vector_f3(lab: &mut Lab) {
+    lab.code.functions[2].vector = true;
+}
+
+#[tokio::test]
+async fn an_interrupt_landing_from_a_new_routine_leaves_the_entered_line_and_hash_alone() {
+    let mut lab = Lab::new();
+    with_vector_f3(&mut lab);
+    // F3 is called from F4 (the last instruction of its first block).
+    lab.record(
+        spec("r1b")
+            .executes_in(1, &[0x3000, 0x4000], 20)
+            .edge(0x400e, 0x3000, 21),
+    );
+    assert!(lab.derive().await.calls > 0);
+    let (hashes, block) = (lab.hashes(), lab.block(F3));
+    assert!(
+        block.contains("- entered from routines: FUN_00004000 (0x004000)"),
+        "{block}"
+    );
+
+    // A new run interrupts F2 in the middle of a block; the handler is F3.
+    lab.record(
+        spec("r2")
+            .executes_in(1, &[0x3000], 30)
+            .edge(0x2004, 0x3000, 31),
+    );
+
+    assert_eq!(lab.block(F3), block);
+    assert_eq!(lab.hashes(), hashes);
+    assert!(lab.stale().is_empty());
+    assert_eq!(lab.derive().await.calls, 0);
+}
+
+#[tokio::test]
+async fn a_routine_entered_only_by_interrupt_says_so_and_a_further_interrupt_changes_nothing() {
+    let mut lab = Lab::new();
+    with_vector_f3(&mut lab);
+    lab.record(
+        spec("r1b")
+            .executes_in(1, &[0x3000], 20)
+            .edge(0x2004, 0x3000, 21),
+    );
+    assert!(lab.derive().await.calls > 0);
+    let (hashes, block) = (lab.hashes(), lab.block(F3));
+    assert!(block.contains("- entered by interrupt"), "{block}");
+    assert!(!block.contains("entered from routines"), "{block}");
+
+    // Another run interrupts F4 mid-block, landing in the same handler.
+    lab.record(
+        spec("r2")
+            .executes_in(1, &[0x3000], 30)
+            .edge(0x4004, 0x3000, 31),
+    );
+
+    assert_eq!(lab.block(F3), block);
+    assert_eq!(lab.hashes(), hashes);
+    assert!(lab.stale().is_empty());
+}
+
+#[tokio::test]
+async fn an_edge_into_a_routine_that_is_not_a_vector_target_is_a_call_wherever_it_starts() {
+    let lab = Lab::new();
+    lab.record(
+        spec("r1b")
+            .executes_in(1, &[0x3000], 20)
+            .edge(0x2004, 0x3000, 21),
+    );
+    let block = lab.block(F3);
+    assert!(
+        block.contains("- entered from routines: FUN_00002000 (0x002000)"),
+        "{block}"
+    );
+    assert!(!block.contains("entered by interrupt"), "{block}");
 }

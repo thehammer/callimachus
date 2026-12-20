@@ -151,7 +151,9 @@ impl Observations {
             .map(|&i| &self.snapshot.routines[i])
             .collect();
         if callers.is_empty() {
-            return None;
+            return routine
+                .entered_by_interrupt
+                .then(|| "- entered by interrupt".to_string());
         }
         let shown: Vec<String> = callers
             .iter()

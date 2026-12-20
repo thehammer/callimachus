@@ -125,6 +125,7 @@ pub fn code_map(root: &Path) -> Result<CodeMap> {
             address,
             ranges,
             has_c: f.decompile_ok,
+            vector: f.discovered_by.iter().any(|d| d == "vector"),
         });
     }
     out_functions.sort_by_key(|f| f.address);

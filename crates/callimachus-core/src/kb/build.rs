@@ -3,7 +3,7 @@
 //!
 //! The build never calls an LLM and makes no network call.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -21,7 +21,7 @@ use super::code_map::CodeMap;
 use super::config::KbConfig;
 use super::coverage::{FactInput, JoinInput, RunInput, StaticEdge, join};
 use super::evidence::{CachedRun, RunDataCache, load_run_with, read_run_id};
-use super::snapshot::Snapshot;
+use super::snapshot::{BuildInputs, Snapshot};
 use super::status::{ClaimsInput, LlmArtifacts, apply};
 
 /// Static edge kinds the build and queries use.
@@ -162,16 +162,19 @@ pub fn static_edges(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<Stat
 
 /// Load every registered run, verified against the corpus's program hash.
 pub fn load_runs(db: &dyn StorageBackend, corpus_id: &str) -> Result<Vec<RunInput>> {
-    load_runs_with(db, corpus_id, &super::evidence::NoCache).map(|(runs, _)| runs)
+    load_runs_with(db, corpus_id, &super::evidence::NoCache, false).map(|(runs, _)| runs)
 }
 
 /// [`load_runs`] with a parse cache; also returns how many runs were parsed.
 /// Run paths stay as registered (relative to the evidence root when the
 /// folder is under it), so moving the evidence root changes no snapshot.
+/// With `verify`, every listed file of every run is re-hashed (the cache's
+/// size and mtime shortcut is ignored).
 pub fn load_runs_with(
     db: &dyn StorageBackend,
     corpus_id: &str,
     cache: &dyn RunDataCache,
+    verify: bool,
 ) -> Result<(Vec<RunInput>, usize)> {
     let corpus = db.corpus_require(corpus_id)?;
     let cartridge = corpus
@@ -200,7 +203,7 @@ pub fn load_runs_with(
             continue;
         }
         out.push(
-            match load_run_with(Path::new(&path), cartridge.as_deref(), cache) {
+            match load_run_with(Path::new(&path), cartridge.as_deref(), cache, verify) {
                 Ok((run, _)) if run.id != id => {
                     unresolved(format!("id differs: run.json says {:?}", run.id))
                 }
@@ -323,7 +326,7 @@ pub fn input_digest_with(
 }
 
 /// Read a file named by the config, relative to the config file's folder.
-fn read_relative(config_file: &str, name: &str) -> Result<(String, Vec<u8>)> {
+pub(crate) fn read_relative(config_file: &str, name: &str) -> Result<(String, Vec<u8>)> {
     let base = Path::new(config_file).parent().unwrap_or(Path::new(""));
     let path = base.join(name);
     let bytes =
@@ -337,6 +340,21 @@ pub fn load_claims(
     config_file: &str,
     facts: &[FactInput],
 ) -> Result<(ClaimSet, Vec<Reason>)> {
+    load_claims_hashed(config, config_file, facts).map(|(set, reasons, _)| (set, reasons))
+}
+
+/// sha256 (hex) of bytes.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// [`load_claims`], also returning the sha256 of every file read, by the name
+/// the config gives it. The hashes are of the bytes that were parsed.
+pub fn load_claims_hashed(
+    config: &KbConfig,
+    config_file: &str,
+    facts: &[FactInput],
+) -> Result<(ClaimSet, Vec<Reason>, BTreeMap<String, String>)> {
     let has = |id: &str, kind: Option<&str>| {
         facts
             .iter()
@@ -354,8 +372,10 @@ pub fn load_claims(
         is_fact: &is_fact,
     };
     let mut set = ClaimSet::default();
+    let mut hashes = BTreeMap::new();
     for name in &config.claims {
         let (name, bytes) = read_relative(config_file, name)?;
+        hashes.insert(name.clone(), sha256_hex(&bytes));
         set.add_file(&bytes, &name, &ctx)
             .map_err(|e| CalError::Other(e.to_string()))?;
     }
@@ -363,10 +383,11 @@ pub fn load_claims(
         None => vec![],
         Some(name) => {
             let (name, bytes) = read_relative(config_file, name)?;
+            hashes.insert(name.clone(), sha256_hex(&bytes));
             parse_reasons(&bytes, &name).map_err(|e| CalError::Other(e.to_string()))?
         }
     };
-    Ok((set, reasons))
+    Ok((set, reasons, hashes))
 }
 
 /// The corpus's LLM artifacts: summaries, purposes and contracts (counted
@@ -458,6 +479,7 @@ pub fn compute(
         config_bytes,
         config_file,
         &super::evidence::NoCache,
+        false,
     )
     .map(|(s, _)| s)
 }
@@ -470,6 +492,7 @@ fn compute_with(
     config_bytes: &[u8],
     config_file: &str,
     cache: &dyn RunDataCache,
+    verify: bool,
 ) -> Result<(Snapshot, usize)> {
     code.validate()
         .map_err(|e| CalError::Other(format!("invalid code map: {e}")))?;
@@ -483,13 +506,13 @@ fn compute_with(
     };
     let config = KbConfig::parse(config_bytes, config_file, &is_variable)
         .map_err(|e| CalError::Other(e.to_string()))?;
-    let (claims, reasons) = load_claims(&config, config_file, &facts)?;
+    let (claims, reasons, file_hashes) = load_claims_hashed(&config, config_file, &facts)?;
     let claims = ClaimsInputs {
         claims,
         reasons,
         llm: llm_artifacts(db, corpus_id)?,
     };
-    let (runs, parsed) = load_runs_with(db, corpus_id, cache)?;
+    let (runs, parsed) = load_runs_with(db, corpus_id, cache, verify)?;
     let edges = static_edges(db, corpus_id)?;
     let digest = input_digest_with(code, &runs, &facts, &edges, mask, config_bytes, &claims);
     let mut snapshot = join(&JoinInput {
@@ -501,6 +524,24 @@ fn compute_with(
         runs: &runs,
         address_mask: mask,
         input_digest: digest,
+    });
+    // What staleness checks later: the registered runs, the config file and
+    // the claims and reasons files, as read now. A config that is not a file
+    // (bytes handed in by a caller) cannot be re-read, so it is not tracked.
+    let tracked = Path::new(config_file).is_file();
+    let registered: Vec<String> = db
+        .kb_run_list(corpus_id)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    snapshot.inputs = Some(BuildInputs {
+        runs: registered,
+        config: tracked.then(|| sha256_hex(config_bytes)),
+        files: if tracked {
+            file_hashes
+        } else {
+            BTreeMap::new()
+        },
     });
     let resolve = |about: &str| resolve_about(db, corpus_id, code, &facts, about);
     apply(
@@ -518,6 +559,10 @@ fn compute_with(
     Ok((snapshot, parsed))
 }
 
+/// The corpus-config key that records where the config file of the latest
+/// build lives, so a later query can tell whether it changed.
+pub const CONFIG_PATH_KEY: &str = "kb_config_path";
+
 /// `kb build`: compute and store the snapshot. When the result equals the
 /// latest stored snapshot nothing is stored, and the comparison is with
 /// that same snapshot.
@@ -528,13 +573,48 @@ pub fn build(
     config_bytes: &[u8],
     config_file: &str,
 ) -> Result<BuildOutcome> {
+    build_with(
+        db,
+        corpus_id,
+        code,
+        config_bytes,
+        config_file,
+        &BuildOptions::default(),
+    )
+}
+
+/// Options of [`build_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuildOptions {
+    /// Re-hash every evidence file, ignoring the cache's (size, mtime)
+    /// shortcut. Use for final and acceptance builds.
+    pub verify: bool,
+}
+
+/// [`build`] with options.
+pub fn build_with(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    code: &CodeMap,
+    config_bytes: &[u8],
+    config_file: &str,
+    options: &BuildOptions,
+) -> Result<BuildOutcome> {
     let cache = StoreCache {
         db,
         corpus_id,
         uncached: Mutex::new(Vec::new()),
     };
-    let (snapshot, parsed_runs) =
-        compute_with(db, corpus_id, code, config_bytes, config_file, &cache)?;
+    let (snapshot, parsed_runs) = compute_with(
+        db,
+        corpus_id,
+        code,
+        config_bytes,
+        config_file,
+        &cache,
+        options.verify,
+    )?;
+    record_config_path(db, corpus_id, config_file)?;
     // Keep the cache of every registered run, resolved or not: a run whose
     // folder is only temporarily unavailable keeps its row.
     let keep: Vec<String> = db
@@ -569,6 +649,28 @@ pub fn build(
         parsed_runs,
         uncached,
     })
+}
+
+/// Record the absolute path of the config file in the corpus config (or drop
+/// the key when the config is not a file), so staleness can re-read it.
+fn record_config_path(db: &dyn StorageBackend, corpus_id: &str, config_file: &str) -> Result<()> {
+    let corpus = db.corpus_require(corpus_id)?;
+    let path = std::fs::canonicalize(config_file)
+        .ok()
+        .map(|p| p.display().to_string());
+    let mut config = corpus.config.clone();
+    let current = config.get(CONFIG_PATH_KEY).and_then(|v| v.as_str());
+    if current == path.as_deref() {
+        return Ok(());
+    }
+    let Some(obj) = config.as_object_mut() else {
+        return Ok(());
+    };
+    match path {
+        Some(p) => obj.insert(CONFIG_PATH_KEY.into(), p.into()),
+        None => obj.remove(CONFIG_PATH_KEY),
+    };
+    db.corpus_set_config(corpus_id, &config)
 }
 
 /// The latest stored snapshot and the one before it.

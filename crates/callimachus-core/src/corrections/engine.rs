@@ -853,4 +853,251 @@ mod tests {
         let after_ids: Vec<String> = entities.iter().map(|e| e.id.clone()).collect();
         assert_eq!(before_ids, after_ids, "entity order/ids unchanged");
     }
+
+    // -----------------------------------------------------------------------
+    // Facts-by-anchor index
+    // -----------------------------------------------------------------------
+
+    fn fact(id: &str, kind: &str, data: serde_json::Value) -> FactRecord {
+        FactRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            topic: None,
+            summary: format!("summary of {id}"),
+            data,
+            confidence: "inferred".to_string(),
+            evidence: vec![],
+            notes: None,
+        }
+    }
+
+    fn layout(id: &str, name: &str) -> FactRecord {
+        fact(
+            id,
+            LAYOUT_KIND,
+            serde_json::json!({"name": name, "bases": ["base"]}),
+        )
+    }
+
+    fn record_fact(
+        n: usize,
+        corpus: &str,
+        fact: FactRecord,
+        retracted: bool,
+        anchors: &[&str],
+    ) -> Correction {
+        make_record_at(
+            &format!("c{n:03}"),
+            corpus,
+            CorrectionKind::Fact {
+                fact,
+                retracted,
+                anchors: anchors.iter().map(|a| a.to_string()).collect(),
+            },
+            &format!("2026-01-01T00:00:{n:02}Z"),
+        )
+    }
+
+    /// A mixed history: re-recorded facts (one moves its anchors), retracted
+    /// facts (one reinstated later), a duplicate anchor, a second corpus, layout
+    /// facts (one retracted) and a record that is not a fact at all.
+    fn mixed_history() -> Vec<Correction> {
+        vec![
+            record_fact(
+                1,
+                CORPUS,
+                fact("a", "field", serde_json::Value::Null),
+                false,
+                &["e1", "e2"],
+            ),
+            record_fact(2, CORPUS, layout("lay1", "obj"), false, &["e2", "e3"]),
+            record_fact(
+                3,
+                CORPUS,
+                fact("b", "field", serde_json::Value::Null),
+                false,
+                &["e1", "e1"],
+            ),
+            record_fact(
+                4,
+                CORPUS,
+                fact("c", "field", serde_json::Value::Null),
+                false,
+                &["e2"],
+            ),
+            record_fact(
+                5,
+                "other",
+                fact("a", "field", serde_json::Value::Null),
+                false,
+                &["e1"],
+            ),
+            // `a` is re-recorded and no longer anchored to e1; it keeps its slot.
+            record_fact(
+                6,
+                CORPUS,
+                fact("a", "field", serde_json::Value::Null),
+                false,
+                &["e2", "e4"],
+            ),
+            record_fact(
+                7,
+                CORPUS,
+                fact("c", "field", serde_json::Value::Null),
+                true,
+                &["e2"],
+            ),
+            record_fact(8, CORPUS, layout("lay2", "arr"), false, &["e3"]),
+            record_fact(9, CORPUS, layout("lay2", "arr"), true, &["e3"]),
+            make_record_at(
+                "c010",
+                CORPUS,
+                CorrectionKind::EditSummary {
+                    target_kind: "entity".into(),
+                    target_id: "e1".into(),
+                    text: "x".into(),
+                },
+                "2026-01-01T00:00:10Z",
+            ),
+            record_fact(
+                11,
+                CORPUS,
+                fact("d", "field", serde_json::Value::Null),
+                true,
+                &["e1"],
+            ),
+            record_fact(
+                12,
+                CORPUS,
+                fact("d", "field", serde_json::Value::Null),
+                false,
+                &["e1", "e4"],
+            ),
+            record_fact(13, CORPUS, layout("lay3", "rec"), false, &["e4", "e2"]),
+        ]
+    }
+
+    /// The scan the index replaced: every latest record, filtered by anchor.
+    fn scan_anchored(engine: &CorrectionsEngine, entity: &str) -> Vec<(Option<String>, String)> {
+        engine
+            .latest_facts()
+            .into_iter()
+            .filter(|e| !e.retracted && e.anchors.iter().any(|a| a == entity))
+            .map(|e| (e.corpus_id.map(String::from), e.fact.id.clone()))
+            .collect()
+    }
+
+    fn indexed_anchored(engine: &CorrectionsEngine, entity: &str) -> Vec<(Option<String>, String)> {
+        engine
+            .facts_anchored_to(entity)
+            .into_iter()
+            .map(|e| (e.corpus_id.map(String::from), e.fact.id.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_anchor_index_returns_what_the_linear_scan_returned_in_the_same_order() {
+        let engine = CorrectionsEngine::new(mixed_history());
+        for entity in ["e1", "e2", "e3", "e4", "e5"] {
+            assert_eq!(
+                indexed_anchored(&engine, entity),
+                scan_anchored(&engine, entity),
+                "{entity}"
+            );
+        }
+        // Spot-check the expectations the scan itself encodes.
+        let ids = |e: &str| -> Vec<String> {
+            indexed_anchored(&engine, e)
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect()
+        };
+        assert_eq!(
+            ids("e1"),
+            ["b", "a", "d"],
+            "the first corpus's a moved away; the other corpus's a is a separate fact"
+        );
+        assert_eq!(
+            ids("e2"),
+            ["a", "lay1", "lay3"],
+            "c is retracted; a keeps its first slot"
+        );
+        assert!(ids("e5").is_empty());
+    }
+
+    #[test]
+    fn a_fact_with_a_repeated_anchor_is_listed_once() {
+        let engine = CorrectionsEngine::new(mixed_history());
+        let ids: Vec<String> = engine
+            .facts_for_entity("e1")
+            .into_iter()
+            .map(|(f, _)| f.id)
+            .collect();
+        assert_eq!(ids.iter().filter(|i| *i == "b").count(), 1, "{ids:?}");
+    }
+
+    #[test]
+    fn retracted_facts_are_not_anchored_and_a_reinstated_fact_is() {
+        let engine = CorrectionsEngine::new(mixed_history());
+        let at = |e: &str| -> Vec<String> {
+            engine
+                .facts_for_entity(e)
+                .into_iter()
+                .map(|(f, _)| f.id)
+                .collect()
+        };
+        assert!(!at("e2").contains(&"c".to_string()), "c was retracted");
+        assert!(at("e1").contains(&"d".to_string()), "d was reinstated");
+        assert!(at("e4").contains(&"d".to_string()));
+        // A retraction of the latest record of a layout hides it everywhere.
+        assert!(
+            at("e3").iter().all(|id| !id.starts_with("lay2")),
+            "{:?}",
+            at("e3")
+        );
+    }
+
+    #[test]
+    fn layout_facts_match_the_linear_scan_by_corpus() {
+        let engine = CorrectionsEngine::new(mixed_history());
+        let scan = |corpus: Option<&str>| -> Vec<String> {
+            engine
+                .latest_facts()
+                .into_iter()
+                .filter(|e| {
+                    !e.retracted
+                        && e.fact.kind == LAYOUT_KIND
+                        && corpus.is_none_or(|c| e.corpus_id == Some(c))
+                })
+                .map(|e| e.fact.id.clone())
+                .collect()
+        };
+        for corpus in [None, Some(CORPUS), Some("other"), Some("missing")] {
+            let got: Vec<String> = engine
+                .layout_facts_with_corpus(corpus)
+                .into_iter()
+                .map(|(f, _, _)| f.id.clone())
+                .collect();
+            assert_eq!(got, scan(corpus), "{corpus:?}");
+        }
+        assert_eq!(
+            engine
+                .layout_facts(Some(CORPUS))
+                .into_iter()
+                .map(|(f, _)| f.id.as_str())
+                .collect::<Vec<_>>(),
+            ["lay1", "lay3"]
+        );
+    }
+
+    #[test]
+    fn asking_twice_gives_the_same_answer() {
+        let engine = CorrectionsEngine::new(mixed_history());
+        assert_eq!(
+            indexed_anchored(&engine, "e2"),
+            indexed_anchored(&engine, "e2")
+        );
+        let first = engine.layout_facts(None).len();
+        assert_eq!(engine.layout_facts(None).len(), first);
+    }
 }

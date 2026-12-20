@@ -130,6 +130,10 @@ pub struct Routine {
     /// order, so a new run changes it only by adding a calling routine.
     #[serde(default)]
     pub entered_by: Vec<u64>,
+    /// True when the only edges into the entry are interrupts (an interrupted
+    /// instruction is not a call, so `entered_from` and `entered_by` are empty).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entered_by_interrupt: bool,
     pub runs: u32,
     pub poked_runs: u32,
     /// The claim giving the routine's role: an anchored `routine` fact, else
@@ -291,6 +295,22 @@ pub struct RunObservations {
     pub rows: Vec<(u32, u32, u64, u64)>,
 }
 
+/// What a build was computed from, kept so a later query can tell that the
+/// build no longer matches its inputs (see `kb::fresh`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BuildInputs {
+    /// Every registered run id (resolved or not), sorted.
+    pub runs: Vec<String>,
+    /// sha256 of the config file's bytes; `None` when the build was given
+    /// the config as bytes rather than a file, so it cannot be re-read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    /// sha256 of the claims files and the reasons file the config names (the
+    /// checks, external mechanics and survey claims), by file name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub format: u32,
@@ -341,6 +361,10 @@ pub struct Snapshot {
     /// Build warnings (an `about` entry that does not resolve, ...).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// What the build was computed from; `None` on a build made before inputs
+    /// were recorded, which is then always stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<BuildInputs>,
 }
 
 /// The status of a statement about the program.
@@ -516,7 +540,7 @@ pub struct GivenReason {
 /// A review item: not a contradiction, but something to look at.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ReviewItem {
-    /// `confirmed-no-observation`, `table-count-below`, `not-evaluable`,
+    /// `confirmed-no-observation`, `table-count-below`, `table-count-above`, `not-evaluable`,
     /// `no-observation`, `perturbed-only`, `ambiguous-index`, `unanchored`, `reason-for-running-code`
     /// or `reason-target-unknown`.
     pub kind: String,

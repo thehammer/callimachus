@@ -11,7 +11,7 @@ use crate::kb::build::STATIC_EDGE_KINDS;
 use crate::kb::condition::{Condition, INPUT_VAR};
 use crate::kb::config::ANY_STATE;
 use crate::kb::coverage::{block_stats, matching_states};
-use crate::kb::fresh::ShownStatus;
+use crate::kb::fresh::{ShownStatus, Staleness};
 use crate::kb::report::{self, ExpandOptions};
 use crate::kb::snapshot::{FirstSeen, Snapshot, fmt_addr};
 use crate::query::service::QueryService;
@@ -44,6 +44,15 @@ impl QueryService {
             .flatten()
             .map(|e| e.canonical_name)
             .unwrap_or_else(|| id.to_string())
+    }
+
+    /// The staleness of a loaded build against the facts, runs, config and
+    /// claims files as they are now. When it cannot be checked, every status
+    /// is stale.
+    fn kb_staleness(&self, corpus_id: &str, s: &Snapshot) -> Staleness {
+        crate::kb::fresh::staleness(self.backend().as_ref(), corpus_id, s).unwrap_or_else(|e| {
+            Staleness::all_stale(format!("staleness could not be checked: {e}"))
+        })
     }
 
     /// The latest snapshot of a corpus, cached by its sequence and input digest.
@@ -401,8 +410,15 @@ pub fn routine_state_stats(s: &Snapshot, r: &crate::kb::snapshot::Routine) -> Ve
         .collect()
 }
 
-/// A routine (by entity id) as an observed reader or writer.
-fn observed_routine(s: &Snapshot, entity_id: &str, name: &str, edge: &str) -> Value {
+/// A routine (by entity id) as an observed reader or writer. Its role status
+/// is `stale` when the build no longer matches its inputs.
+fn observed_routine(
+    s: &Snapshot,
+    stale: &Staleness,
+    entity_id: &str,
+    name: &str,
+    edge: &str,
+) -> Value {
     match s.routine_by_entity(entity_id) {
         Some(r) if r.reached => json!({
             "entity_id": entity_id,
@@ -410,7 +426,7 @@ fn observed_routine(s: &Snapshot, entity_id: &str, name: &str, edge: &str) -> Va
             "address": fmt_addr(r.address),
             "edge": edge,
             "status": "observed",
-            "role_status": r.status,
+            "role_status": stale.shown_routine(r).0,
             "states": routine_state_stats(s, r),
         }),
         Some(r) => json!({
@@ -419,7 +435,7 @@ fn observed_routine(s: &Snapshot, entity_id: &str, name: &str, edge: &str) -> Va
             "address": fmt_addr(r.address),
             "edge": edge,
             "status": NEVER_OBSERVED,
-            "role_status": r.status,
+            "role_status": stale.shown_routine(r).0,
             "states": [],
         }),
         None => json!({
@@ -432,21 +448,28 @@ fn observed_routine(s: &Snapshot, entity_id: &str, name: &str, edge: &str) -> Va
     }
 }
 
-/// A claim's summary for query output.
-fn claim_brief(c: &crate::kb::snapshot::ClaimEntry) -> Value {
-    json!({
+/// A claim's summary for query output; the status is `stale` (with the
+/// reason) when the build no longer matches its inputs.
+fn claim_brief(stale: &Staleness, c: &crate::kb::snapshot::ClaimEntry) -> Value {
+    let (status, reason) = stale.shown(c);
+    let mut v = json!({
         "id": c.id,
         "origin": c.origin,
         "kind": c.kind,
         "topic": c.topic,
         "text": c.text,
-        "status": c.status,
+        "status": status,
+
         "check": c.check,
         "observations": c.evidence,
         "supporting_runs": c.supporting_runs,
         "supporting_states": c.supporting_states,
         "perturbed_runs": c.perturbed_runs,
-    })
+    });
+    if let Some(r) = reason {
+        v["stale"] = json!(crate::kb::fresh::stale_line(&c.id, r));
+    }
+    v
 }
 
 impl QueryService {
@@ -462,18 +485,29 @@ impl QueryService {
             return (vec![], None);
         };
         let s = &loaded.snapshot;
+        let stale = self.kb_staleness(corpus_id, s);
         for f in facts.iter_mut() {
             match s.claim(&f.id) {
                 Some(c) => {
-                    f.status = Some(c.status);
+                    let (status, reason) = stale.shown(c);
+                    f.status = Some(status);
+                    f.stale = reason.map(str::to_string);
                     f.observations = c.evidence.clone();
                     f.perturbed_runs = c.perturbed_runs.clone();
                 }
-                // Imported after the build: no observation yet.
-                None => f.status = Some(crate::kb::status::fact_base(&f.confidence)),
+                // Imported after the build: nothing was checked.
+                None => {
+                    f.status = Some(ShownStatus::Stale);
+                    f.stale = Some(
+                        stale
+                            .build_reason()
+                            .unwrap_or("the fact was added after the build")
+                            .to_string(),
+                    );
+                }
             }
         }
-        facts.sort_by_key(|f| f.status != Some(Status::Contradicted));
+        facts.sort_by_key(|f| f.status != Some(ShownStatus::Contradicted));
         let claims = report::contradicted_first(
             s.claims
                 .iter()
@@ -486,20 +520,26 @@ impl QueryService {
             source: c.source.clone(),
             topic: c.topic.clone(),
             text: c.text.clone(),
-            status: c.status,
+            status: stale.shown(c).0,
+            stale: stale.shown(c).1.map(str::to_string),
             observations: c.evidence.clone(),
             perturbed_runs: c.perturbed_runs.clone(),
         })
         .collect();
         let routine = s.routine_by_entity(entity_id).map(|r| {
-            json!({
-                "status": r.status,
+            let (status, reason) = stale.shown_routine(r);
+            let mut v = json!({
+                "status": status,
                 "role": r.role,
                 "llm_purpose": r.llm_purpose,
                 "reached": r.reached,
                 "unreached": r.unreached,
                 "reasons": r.reasons,
-            })
+            });
+            if let Some(reason) = reason {
+                v["stale"] = json!(reason);
+            }
+            v
         });
         (claims, routine)
     }
@@ -552,6 +592,7 @@ impl QueryService {
     pub(crate) fn edges_observed(&self, corpus_id: &str, entity_id: &str) -> Option<Value> {
         let loaded = self.kb_latest(corpus_id).ok().flatten()?;
         let s = &loaded.snapshot;
+        let stale = self.kb_staleness(corpus_id, s);
         let db = self.backend();
         let inbound = db
             .edge_get_for_entity(entity_id, EdgeDirection::Inbound, None, 100_000)
@@ -576,7 +617,13 @@ impl QueryService {
             if !seen.insert((e.from_entity_id.clone(), e.kind.clone())) {
                 continue;
             }
-            let v = observed_routine(s, &e.from_entity_id, &name_of(&e.from_entity_id), &e.kind);
+            let v = observed_routine(
+                s,
+                &stale,
+                &e.from_entity_id,
+                &name_of(&e.from_entity_id),
+                &e.kind,
+            );
             if e.kind == "writes" {
                 writers.push(v);
             } else {
@@ -596,7 +643,7 @@ impl QueryService {
             "value_changes": value_changes,
             "claims": report::contradicted_first(about.into_iter())
                 .into_iter()
-                .map(claim_brief)
+                .map(|c| claim_brief(&stale, c))
                 .collect::<Vec<_>>(),
         }))
     }
@@ -623,6 +670,7 @@ impl QueryService {
     pub(crate) fn explain_kb(&self, corpus_id: &str, entity_ids: &[String]) -> Option<Value> {
         let loaded = self.kb_latest(corpus_id).ok().flatten()?;
         let s = &loaded.snapshot;
+        let stale = self.kb_staleness(corpus_id, s);
         let db = self.backend();
         let routines: Vec<&crate::kb::snapshot::Routine> = entity_ids
             .iter()
@@ -640,7 +688,13 @@ impl QueryService {
                 .into_iter()
                 .filter(|e| seen.insert(e.from_entity_id.clone()))
                 .map(|e| {
-                    observed_routine(s, &e.from_entity_id, &name_of(&e.from_entity_id), "writes")
+                    observed_routine(
+                        s,
+                        &stale,
+                        &e.from_entity_id,
+                        &name_of(&e.from_entity_id),
+                        "writes",
+                    )
                 })
                 .collect()
         };
@@ -669,18 +723,23 @@ impl QueryService {
         let routine_json: Vec<Value> = routines
             .iter()
             .map(|r| {
-                json!({
+                let (status, reason) = stale.shown_routine(r);
+                let mut v = json!({
                     "entity_id": r.entity_id,
                     "name": r.name,
                     "address": fmt_addr(r.address),
                     "role": r.role,
-                    "status": r.status,
+                    "status": status,
                     "llm_purpose": r.llm_purpose,
                     "reached": r.reached,
                     "states": routine_state_stats(s, r),
                     "reads": variables(r, "reads"),
                     "writes": variables(r, "writes"),
-                })
+                });
+                if let Some(reason) = reason {
+                    v["stale"] = json!(reason);
+                }
+                v
             })
             .collect();
         let ids: BTreeSet<&str> = routines.iter().map(|r| r.entity_id.as_str()).collect();
@@ -690,7 +749,7 @@ impl QueryService {
                 .filter(|c| c.anchors.iter().any(|a| ids.contains(a.as_str()))),
         )
         .into_iter()
-        .map(claim_brief)
+        .map(|c| claim_brief(&stale, c))
         .collect();
         Some(json!({
             "build": s.build_id(),

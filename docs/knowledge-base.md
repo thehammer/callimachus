@@ -154,7 +154,14 @@ and computes a snapshot. Everything is deterministic: sorted collections, no tim
   in this version.
 - Whether it has C (`decompile_ok`).
 - **Entered from**: edges into its entry address from outside the routine (its ranges and
-  blocks), up to 8, earliest first.
+  blocks), up to 8, earliest first. An edge whose source is an **interrupted instruction** is
+  not a call: it is left out of *entered from* and of the calling routines, and a routine
+  entered only that way is marked **entered by interrupt**. The capture format records an
+  interrupt as an edge from the interrupted instruction to the handler's entry, so the rule
+  needs the code map: the routine must have been discovered as a vector target (`discovered_by`
+  holds `vector`) and the source must be an instruction that is not the last of its basic block
+  (a control transfer ends a block). With no block list, or an interrupt that lands on a block's
+  last instruction, the edge cannot be told from a call and counts as one.
 - Runs that executed any of its blocks, and how many of those were poked.
 
 ### Hidden code
@@ -179,11 +186,17 @@ and computes a snapshot. Everything is deterministic: sorted collections, no tim
 For each code table (`code-pointers`, `code-offsets`, `branch`) with `targets`, index i is
 **observed** when an edge `from -> targets[i]` exists whose `from` lies in a routine listed in
 the table's `readers` **and** the index is unambiguous: its target appears only once in the
-table, and the routine at that target is not also entered from code that does not read the
-table (a direct call). An index whose target repeats (padding, a default handler), or whose
-target is also entered directly, is **ambiguous**: it is never counted as observed, never
-raises a contradiction, and is a review item (`ambiguous-index`). The snapshot keeps the observed
-indices, the highest one and the ambiguous indices.
+table, the routine at that target is not also entered from code that does not read the
+table (a direct call), and the readers enter that target from **one instruction only**. An edge
+from a reader to a table target can be a direct call rather than a dispatch, and the edge data
+cannot tell which; a second entering instruction of the reader (or of another reader) is a path
+that is not the dispatch. An index whose target repeats (padding, a default handler), is entered
+by more than one reader instruction, or is also entered directly, is **ambiguous**: it is never
+counted as observed, never raises a contradiction, and is a review item (`ambiguous-index`). The
+snapshot keeps the observed indices, the highest one and the ambiguous indices.
+
+Reader edges alone never **contradict** a table count: a dispatch index at or beyond a claimed
+count is a review item (`table-count-above`), not a contradiction.
 
 ### Topics
 
@@ -242,7 +255,12 @@ snapshot stores nothing.
 
 Every listed run file is verified against `run.json` on every build. A file is hashed (sha256)
 unless the parse cache holds a record of it with the same size and modification time, in which
-case the recorded hash stands and the file is not read. The four data files are read whole,
+case the recorded hash stands and the file is not read. **`calli kb build --verify`** ignores
+that shortcut and re-hashes every listed file of every run: use it for final and acceptance
+builds, where nothing may rest on a file's size and mtime. When the cache cannot serve a run
+(its body does not decode, or its key no longer matches) and a file has to be parsed after being
+verified by stat, the bytes about to be parsed are hashed and compared with `run.json` first, so
+what is parsed is always what was verified. The four data files are read whole,
 hashed, and parsed from those same bytes; other listed files are hashed by streaming.
 
 The cache (`kb_run_cache`, migration 022) holds one row per registered run: the key of its
@@ -355,7 +373,7 @@ calli kb runs add <corpus> <dir>...     register run folders (absolute path + id
                                         the same id with a different path is refused
 calli kb runs list <corpus>
 calli kb runs remove <corpus> <id>
-calli kb build <corpus> --config FILE   compute and store the snapshot; prints the headline,
+calli kb build <corpus> --config FILE [--verify]   compute and store the snapshot; prints the headline,
                                         `changed: routines N, blocks N, hidden N, claims N` and
                                         `parsed N runs`
 calli kb fact <corpus> <fact id | address> [--require STATUS] [--json]
@@ -423,7 +441,8 @@ Observed in recorded runs (absence is not proof):
 | `observed running in states: a, b` | named states of the routine, sorted; `observed running in no named state` when it ran only outside them; omitted when the config names no states |
 | `never observed running in any recorded run` | a static-only routine; it replaces the three lines after it |
 | `blocks: R of N reached; never reached: ranges` | block-level coverage; adjacent static-only blocks are one range; at most 4 ranges, then ` and N more`; omitted without a block list |
-| `entered from routines: ...` | the routines holding the `from` of the entering edges (every distinct calling routine in the snapshot), sorted by address, at most 4, then ` and N more`; instruction addresses are not shown |
+| `entered from routines: ...` | the routines holding the `from` of the entering edges (every distinct calling routine in the snapshot), sorted by address, at most 4, then ` and N more`; instruction addresses are not shown; interrupt edges are not calls and are left out |
+| `entered by interrupt` | replaces the line above for a routine whose only entering edges are interrupts |
 | `dispatched through table T (indices observed: 0-3)` | for each code table (at most 3, then ` and N more`) in which the routine is the target at observed indices; only the indices where the routine is the target |
 | `topics: t (by fact), u (by edge)` | the routine's topics, sorted by topic name |
 
@@ -445,7 +464,8 @@ executes only blocks already reached, in states already seen, from callers alrea
 changes no hash: `calli stale` lists nothing and an index run makes no LLM call. A run that
 reaches one new block of a routine changes that routine's hash only. (The entered-from line is built from the routine's full set of
 distinct calling routines, which the snapshot records sorted by address with no frame ordering;
-it is capped only when rendered, so a new run's edges change it only by adding a calling routine.)
+it is capped only when rendered, so a new run's edges change it only by adding a calling routine.
+A new run that lands an interrupt in another routine adds no calling routine and changes no hash.)
 
 `calli kb build` ends with `N entities have changed grounding (observed); run calli stale
 <corpus> to list them` (purpose pass only; `0 entities have changed grounding (observed)`
@@ -588,7 +608,7 @@ resolved run. A run that does not watch a variable the check needs is **not eval
 | `value_unchanged_across {var, transition: {var, from, to}}` | `var`, the transition var | `var` is equal in the segment before and the segment at an observed transition | `var` differs between those two segments |
 | `value_after {var, transition, equals: N}` | `var`, the transition var | `var` equals N in the segment at an observed transition | `var` differs from N there |
 | `values_within {var, in?: [..], min?, max?}` | `var` | `var` was observed and every observed value is inside | any observed value is outside |
-| `table_count {table: fact id or address, count}` | nothing | the highest observed dispatch index h is `count − 1` | h ≥ `count` ("dispatch to index h beyond the claimed count") |
+| `table_count {table: fact id or address, count}` | nothing | the highest observed dispatch index h is `count − 1` | nothing (h ≥ `count` is the review item `table-count-above`) |
 
 - `executes` and `executes_only_when` read the run's `coverage.jsonl` rows and evaluate `when`
   per run **state** (the variables must be watched with `state: true`). A state in which a
@@ -601,7 +621,9 @@ resolved run. A run that does not watch a variable the check needs is **not eval
 - `table_count` uses job 1's dispatch observations: index i is observed when an edge from a
   reader routine of the table goes to `targets[i]`. h < `count − 1` is a **review item**
   ("highest observed index h of claimed count N; not a contradiction") and the status stays at
-  its base. The table must be a code table of the bundle with decoded `targets`; otherwise the
+  its base. h ≥ `count` is a review item too (`table-count-above`), never a contradiction: an
+  edge from a reader to a table target can be a direct call rather than a dispatch, and the edge
+  data cannot tell which. The table must be a code table of the bundle with decoded `targets`; otherwise the
   check is not evaluable. `table_count` is applied **automatically** to every `table` fact with
   a `count` and a `code` object, unless a check is attached to the fact explicitly.
 - `COND` is the condition grammar above plus one leaf, `{"state": "<named state>"}`, which holds
@@ -663,10 +685,12 @@ claims-file claim whose `about` names it; else `inferred` when it has an LLM pur
 - `kind` is `block` (the block starting at `target`) or `routine` (the routine at `target`;
   the reason covers all its blocks that have no block reason). `basis` is `shown`, `waiver` or
   `inferred`.
-- A static-only routine with a reason (for it or one of its blocks) moves from "static-only" to
-  **"unreached (with reason)"** in the headline. The block rule applies to a **player-facing**
-  routine too: only a `shown` or `waiver` reason moves it; a routine with only `inferred`
-  reasons stays in "static-only, needs a reason". Elsewhere any basis moves it.
+- A static-only routine moves from "static-only" to **"unreached (with reason)"** in the
+  headline when it has a **routine-level** reason that is enough, or when **every one of its
+  blocks** has a reason that is enough. A reason for some of its blocks does not move it: the
+  other blocks still need one. In a **player-facing** routine only a `shown` or `waiver` reason
+  is enough; a routine with only `inferred` reasons stays in "static-only, needs a reason".
+  Elsewhere any basis is enough.
 - A `waiver` must carry `by` (its owner) and a `shown` reason must carry `evidence`. A reasons
   file with either missing is refused, naming the file, the target and the field, e.g.
   `reasons.json: 0x002560: $.reasons[0].by: a waiver must name its owner in `by``.
@@ -689,13 +713,14 @@ it) makes it inferred; a run that executes that code verifies it.
 |---|---|
 | `confirmed-no-observation` | a `confirmed` fact that is neither verified nor contradicted |
 | `table-count-below` | `table_count` with h < count − 1 in every counted run |
+| `table-count-above` | `table_count` with a reader edge to an index at or beyond the count (not a contradiction: reader edges can be direct calls) |
 | `not-evaluable` | a check no resolved run can evaluate |
 | `no-observation` | a check some run can evaluate, with no observation at all |
 | `perturbed-only` | a claim observed only in perturbed runs |
 | `unanchored` | a claim whose `about` does not resolve |
 | `reason-for-running-code` | a reason whose target is reached |
 | `reason-target-unknown` | a reason whose target is not in the code map |
-| `ambiguous-index` | a table index dispatched to whose target repeats in the table or is also entered directly |
+| `ambiguous-index` | a table index dispatched to whose target repeats in the table, is entered from more than one reader instruction, or is also entered directly |
 
 Job 1's items (executed inside data, overlaps, entered mid-block, hidden inside routines) follow.
 
@@ -714,14 +739,24 @@ tool and `list_facts` accept `require_status` and return
 `{"refused": {"fact": ..., "status": ...}}` instead of the value.
 
 **A stale status never passes.** Each fact claim stores a hash of its fact record in the
-snapshot. `kb fact`, `fact` and `list_facts` compare it with the fact as it is now, and check
-that the run folders behind a `verified` or `contradicted` status are still registered and
-resolve (`run.json` and the evidence file exist). A fact edited or retracted after the build,
-a fact added after it, or a missing run folder makes the status **`stale`**: it is refused
+snapshot, and the snapshot records what it was built from: the registered run ids, a digest of
+the config file, and a digest of every claims file and the reasons file the config names (the
+survey, external-mechanics and check claims). `kb fact`, `fact` and `list_facts` compare these
+with the facts, registered runs and files as they are now, and check that the run folders
+behind a `verified` or `contradicted` status are still registered and resolve (`run.json` and
+the evidence file exist). A fact edited or retracted after the build, a fact added after it, or
+a missing run folder makes that status **`stale`**. A run **registered after the build**, a run
+**removed**, or an **edited (or missing) config, claims or reasons file** makes **every** status
+of the build stale. A build made before inputs were recorded is stale too. The config file is
+found through the path `kb build` recorded in the corpus config (`kb_config_path`); a build
+given the config as bytes rather than a file cannot be re-read, so its config and claims files
+are not compared. A stale status is refused
 under `--require` / `require_status` whatever the status asked for, and printed as
 `<id> is stale: <why>; stale build: rebuild`. JSON and MCP return `"status": "stale"` (with
 `reason` in a refusal; the recorded status stays in `build_status` and the reason in `stale`
-when the value is returned). Run `calli kb build` to clear it.
+when the value is returned). Run `calli kb build` to clear it. `entity`, `explain_component`
+and `entity_edges` apply the same check to the statuses they show: a stale one is shown as
+`stale`, with the reason in `stale`.
 
 A `verified` status always rests on an observation with a non-empty artifact hash and frames;
 a supporting record without them does not verify.

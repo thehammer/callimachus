@@ -62,6 +62,7 @@ fn func(address: u64, name: &str, ranges: &[(u64, u64)]) -> CodeFunction {
         address,
         ranges: ranges.to_vec(),
         has_c: true,
+        vector: false,
     }
 }
 
@@ -1268,18 +1269,28 @@ fn table_count(count: u64) -> World {
 }
 
 #[test]
-fn table_count_is_contradicted_by_a_dispatch_at_or_beyond_the_count() {
+fn a_dispatch_beyond_the_claimed_count_is_a_review_item_never_a_contradiction() {
+    // Reader edges can be direct calls rather than dispatches, so they alone
+    // never contradict a count: the claim keeps its base status.
     let s = table_count(3).snapshot(&[dispatching("r1", &[0, 3])]);
     let c = claim(&s, "survey.jump-count");
-    assert_eq!(c.status, Status::Contradicted);
-    let rec = &counted(c, Effect::Contradicts)[0];
+    assert_eq!(c.status, Status::Inferred);
+    assert_eq!(c.status, c.base);
     assert!(
-        rec.detail
-            .contains("dispatch to index 3 beyond the claimed count"),
-        "{}",
-        rec.detail
+        counted(c, Effect::Contradicts).is_empty(),
+        "{:?}",
+        c.evidence
     );
-    assert_eq!(rec.file, "edges.jsonl");
+    assert!(
+        !c.evidence.iter().any(|e| e.effect == Effect::Contradicts),
+        "{:?}",
+        c.evidence
+    );
+    assert!(
+        has_review(&s, "table-count-above", "survey.jump-count"),
+        "{:?}",
+        s.review
+    );
 }
 
 #[test]
@@ -1335,8 +1346,15 @@ fn a_code_table_fact_with_a_count_is_checked_automatically() {
     assert!(c.check.is_some());
     assert_eq!(
         c.status,
-        Status::Contradicted,
-        "index 3 is beyond a count of 3"
+        Status::Inferred,
+        "index 3 is beyond a count of 3, from reader edges only: a review item"
+    );
+    assert!(
+        s.review
+            .iter()
+            .any(|r| r.kind == "table-count-above" && r.subject == "table.jump"),
+        "{:?}",
+        s.review
     );
 }
 
@@ -1945,9 +1963,9 @@ fn report_world() -> (World, Vec<RunSpec>) {
                 claim_json(
                     "survey.contradicted",
                     "survey",
-                    "The jump table has 2 entries",
+                    "The weapon runs only while b is held",
                 ),
-                json!({"table_count": {"table": "0x009000", "count": 2}}),
+                json!({"executes_only_when": {"at": ["0x001000"], "when": {"var": "input", "held": "b"}}}),
             ),
             claim_json("ext.open", "external", "Holding fire charges a shot"),
             with_check(
@@ -1957,7 +1975,8 @@ fn report_world() -> (World, Vec<RunSpec>) {
         ],
         vec![],
     ));
-    let spec = reaches_two()
+    let spec = input_run("r1")
+        .executes(&[0x1000, 0x100a], 10)
         .executes(&[ENEMY_FIRE, 0x8000], 10)
         .edge(0x2004, 0x5030, 30);
     (w, vec![spec])
@@ -2322,6 +2341,49 @@ fn a_target_that_is_also_called_directly_is_ambiguous_not_a_contradiction() {
 }
 
 #[test]
+fn a_target_entered_from_two_instructions_of_the_reader_is_ambiguous_with_a_review_item() {
+    // Index 3 (0x5030) is entered from two different instructions of the
+    // reader: at most one of them is the dispatch, and the edge data cannot
+    // tell which. Not observed, not a contradiction, a review item.
+    let w = table_count(3);
+    let run = run("r1")
+        .executes(&[ENEMY_FIRE], 10)
+        .edge(0x2004, 0x5030, 100)
+        .edge(0x2010, 0x5030, 101);
+    let s = w.snapshot(&[run]);
+    let c = claim(&s, "survey.jump-count");
+    assert_eq!(c.status, Status::Inferred);
+    assert!(counted(c, Effect::Contradicts).is_empty());
+    assert!(
+        has_review(&s, "ambiguous-index", "TBL_9000"),
+        "{:?}",
+        s.review
+    );
+    let d = s.dispatch.iter().find(|d| d.name == "TBL_9000").unwrap();
+    assert!(d.observed.is_empty());
+    assert_eq!(d.highest, None);
+    assert_eq!(d.ambiguous, vec![3]);
+}
+
+#[test]
+fn a_target_entered_from_one_instruction_of_the_reader_is_still_observed() {
+    let w = table_count(4);
+    let run = run("r1")
+        .executes(&[ENEMY_FIRE], 10)
+        .edge(0x2004, 0x5030, 100);
+    let s = w.snapshot(&[run]);
+    let d = s.dispatch.iter().find(|d| d.name == "TBL_9000").unwrap();
+    assert_eq!(d.observed, vec![3]);
+    assert!(d.ambiguous.is_empty());
+    assert!(
+        !s.review.iter().any(|r| r.kind == "ambiguous-index"),
+        "{:?}",
+        s.review
+    );
+    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+}
+
+#[test]
 fn a_unique_target_dispatched_from_a_reader_alongside_an_ambiguous_one_still_counts() {
     let w = table_count(3);
     let run = run("r1")
@@ -2460,6 +2522,96 @@ fn an_inferred_reason_makes_a_non_player_facing_static_only_routine_unreached() 
     let bomb = s.routine_at(BOMB).unwrap();
     assert!(!bomb.player_facing);
     assert!(bomb.unreached);
+}
+
+/// `enemy_fire` (two blocks, not player-facing) is never reached; only
+/// `weapon` runs.
+fn enemy_fire_static_only(items: Vec<Value>) -> Snapshot {
+    reasons_world(reasons(items)).snapshot(&[run("r1").executes(&[WEAPON], 10)])
+}
+
+fn headline(s: &Snapshot) -> String {
+    report::report_text(s, None, None)
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_reason_for_one_block_does_not_make_a_player_facing_routine_unreached() {
+    for basis in ["shown", "waiver"] {
+        let s = weapon_static_only(reason("0x001014", "block", basis, "debug path"));
+        let weapon = s.routine_at(WEAPON).unwrap();
+        assert!(!weapon.reached);
+        assert!(
+            !weapon.unreached,
+            "{basis}: two of its three blocks still need a reason"
+        );
+        let v = expand(&s, "routines.unreached", &ExpandOptions::default());
+        assert!(
+            !item_ids(&v, "name").contains(&"weapon".to_string()),
+            "{basis}: {v}"
+        );
+        assert!(!headline(&s).contains("1 unreached"), "{}", headline(&s));
+        // The routine stays static-only; the other two blocks still need one.
+        let needs = expand(&s, "blocks.needs-reason", &ExpandOptions::default());
+        assert_eq!(
+            item_ids(&needs, "start"),
+            vec!["0x001000", "0x00100a"],
+            "{basis}"
+        );
+    }
+}
+
+#[test]
+fn a_shown_reason_on_every_block_makes_a_player_facing_routine_unreached() {
+    let items: Vec<Value> = ["0x001000", "0x00100a", "0x001014"]
+        .iter()
+        .map(|b| reason(b, "block", "shown", "dead code"))
+        .collect();
+    let s = reasons_world(reasons(items)).snapshot(&[run("r1").executes(&[ENEMY_FIRE], 10)]);
+    assert!(s.routine_at(WEAPON).unwrap().unreached);
+    let v = expand(&s, "routines.unreached", &ExpandOptions::default());
+    assert!(item_ids(&v, "name").contains(&"weapon".to_string()), "{v}");
+    assert!(headline(&s).contains("1 unreached"), "{}", headline(&s));
+}
+
+#[test]
+fn an_inferred_reason_among_the_block_reasons_keeps_a_player_facing_routine_static_only() {
+    let s = reasons_world(reasons(vec![
+        reason("0x001000", "block", "shown", "dead code"),
+        reason("0x00100a", "block", "waiver", "dead code"),
+        reason("0x001014", "block", "inferred", "looks dead"),
+    ]))
+    .snapshot(&[run("r1").executes(&[ENEMY_FIRE], 10)]);
+    assert!(!s.routine_at(WEAPON).unwrap().unreached);
+}
+
+#[test]
+fn a_reason_for_one_block_does_not_make_a_non_player_facing_routine_unreached() {
+    let s = enemy_fire_static_only(vec![reason("0x002020", "block", "inferred", "left over")]);
+    let fire = s.routine_at(ENEMY_FIRE).unwrap();
+    assert!(!fire.player_facing);
+    assert!(!fire.reached);
+    assert!(!fire.unreached, "its other block has no reason");
+}
+
+#[test]
+fn a_reason_for_every_block_makes_a_non_player_facing_routine_unreached() {
+    let s = enemy_fire_static_only(vec![
+        reason("0x002000", "block", "inferred", "left over"),
+        reason("0x002020", "block", "inferred", "left over"),
+    ]);
+    assert!(s.routine_at(ENEMY_FIRE).unwrap().unreached);
+}
+
+#[test]
+fn a_routine_reason_of_any_basis_makes_a_non_player_facing_routine_unreached() {
+    for basis in ["inferred", "shown", "waiver"] {
+        let s = enemy_fire_static_only(vec![reason("0x002000", "routine", basis, "left over")]);
+        assert!(s.routine_at(ENEMY_FIRE).unwrap().unreached, "{basis}");
+    }
 }
 
 // ── final_status: a supporting record must carry a hash and frames ───────────

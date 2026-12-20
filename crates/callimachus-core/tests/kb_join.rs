@@ -27,6 +27,7 @@ fn func(address: u64, name: &str, ranges: &[(u64, u64)], has_c: bool) -> CodeFun
         address,
         ranges: ranges.to_vec(),
         has_c,
+        vector: false,
     }
 }
 
@@ -448,6 +449,38 @@ fn a_dispatch_table_nobody_jumped_through_has_nothing_observed() {
     let s = dispatch_world().join_specs(&[run("r1").executes(&[0x1000], 10)]);
     assert!(s.dispatch[0].observed.is_empty());
     assert_eq!(s.dispatch[0].highest, None);
+}
+
+#[test]
+fn a_target_the_reader_enters_from_two_different_instructions_is_ambiguous() {
+    let s = dispatch_world().join_specs(&[run("r1")
+        .edge(0x2004, 0x1000, 11)
+        .edge(0x2010, 0x1000, 12) // a second instruction of beta into alpha
+        .edge(0x2006, 0x3000, 13)]); // index 3: one instruction only
+    let d = &s.dispatch[0];
+    assert_eq!(d.observed, vec![3]);
+    assert_eq!(d.ambiguous, vec![0]);
+    assert_eq!(d.highest, Some(3));
+}
+
+#[test]
+fn a_target_entered_from_instructions_of_two_readers_is_ambiguous() {
+    let mut w = dispatch_world();
+    w.code.tables[0].readers = vec![0x2000, 0x3000];
+    let s = w.join_specs(&[run("r1")
+        .edge(0x2004, 0x1000, 11) // beta
+        .edge(0x3004, 0x1000, 12)]); // gamma
+    let d = &s.dispatch[0];
+    assert!(d.observed.is_empty());
+    assert_eq!(d.ambiguous, vec![0]);
+}
+
+#[test]
+fn a_target_the_reader_enters_from_one_instruction_is_observed_not_ambiguous() {
+    let s = dispatch_world().join_specs(&[run("r1").edge(0x2004, 0x1000, 11)]);
+    let d = &s.dispatch[0];
+    assert_eq!(d.observed, vec![0]);
+    assert!(d.ambiguous.is_empty());
 }
 
 // ── Topics and player-facing ─────────────────────────────────────────────────

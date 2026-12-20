@@ -15,7 +15,7 @@ use kb_runs::RunSpec;
 use serde_json::{Value, json};
 
 use crate::commands::kb::{
-    build_cmd, report_cmd, runs_add, runs_list, runs_remove, seeds_cmd, show_cmd,
+    build_cmd, build_cmd_with, report_cmd, runs_add, runs_list, runs_remove, seeds_cmd, show_cmd,
 };
 
 const CORP: &str = "toy";
@@ -417,6 +417,55 @@ fn a_run_for_another_program_shows_as_unresolved_in_the_build() {
     );
 }
 
+/// Make every file of a run folder look an hour old, so the parse cache
+/// trusts it by size and mtime once hashed.
+fn age_files(dir: &Path) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for e in std::fs::read_dir(dir).unwrap() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(e.unwrap().path())
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+}
+
+#[test]
+fn build_verify_rehashes_files_that_size_and_mtime_would_vouch_for() {
+    let f = Fixture::new();
+    let dir = f.run(&reaches_first_two());
+    age_files(&dir);
+    runs_add(&f.db, CORP, std::slice::from_ref(&dir)).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+
+    // Change the file without changing its length or its mtime.
+    let cov = dir.join("coverage.jsonl");
+    let mtime = std::fs::metadata(&cov).unwrap().modified().unwrap();
+    let text = std::fs::read_to_string(&cov).unwrap();
+    std::fs::write(&cov, text.replace("0x00100a", "0x001014")).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cov)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    build_cmd_with(&f.db, CORP, &f.config(), false).unwrap();
+    let report = report_cmd(&f.db, CORP, false, None).unwrap();
+    assert!(
+        report.contains("unresolved runs: none"),
+        "a normal build trusts size and mtime: {report}"
+    );
+
+    build_cmd_with(&f.db, CORP, &f.config(), true).unwrap();
+    let report = report_cmd(&f.db, CORP, false, None).unwrap();
+    assert!(
+        report.contains("unresolved runs: r1: hash mismatch: coverage.jsonl"),
+        "{report}"
+    );
+}
+
 // ── report and show ──────────────────────────────────────────────────────────
 
 #[test]
@@ -537,7 +586,7 @@ mod claims {
     use super::kb_runs::RunSpec;
     use super::{CART, CORP, write};
     use crate::commands::inspect::entity_text;
-    use crate::commands::kb::{build_cmd, fact_cmd, runs_add};
+    use crate::commands::kb::{build_cmd, fact_cmd, runs_add, runs_remove};
 
     fn write_bundle(root: &Path) {
         write(
@@ -1063,5 +1112,94 @@ mod claims {
                     && f["refused"]["status"] == "stale"),
             "{data}"
         );
+    }
+
+    // ── stale builds: runs, config and claims files ──────────────────────────
+
+    fn assert_refused_as_stale(fx: &Indexed) {
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 3, "{text}");
+        assert!(
+            text.starts_with("refused: routine.weapon is stale: "),
+            "{text}"
+        );
+        assert!(text.ends_with("; stale build: rebuild\n"), "{text}");
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), true);
+        assert_eq!(code, 3, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v["refused"]["status"], "stale", "{v}");
+    }
+
+    fn assert_passes(fx: &Indexed) {
+        let (text, code) = fx.fact("routine.weapon", Some("verified"), false);
+        assert_eq!(code, 0, "{text}");
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_passes_while_nothing_the_build_read_has_changed() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        assert_passes(&fx);
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_refuses_after_a_run_is_registered_and_passes_after_a_rebuild() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let other = RunSpec::new("r2", CART).executes_in(0, &[0x1014], 30);
+        let dir = other.write(&fx.scratch.path().join("runs"));
+        runs_add(fx.db.as_ref(), CORP, &[dir]).unwrap();
+        assert_refused_as_stale(&fx);
+        build_cmd(fx.db.as_ref(), CORP, &fx.config()).unwrap();
+        assert_passes(&fx);
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_refuses_after_a_run_is_removed() {
+        let other = RunSpec::new("r2", CART).executes_in(0, &[0x1014], 30);
+        let fx = indexed(weapon_verified(), &[r1(), other]).await;
+        assert_passes(&fx);
+        runs_remove(fx.db.as_ref(), CORP, "r2").unwrap();
+        assert_refused_as_stale(&fx);
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_refuses_after_the_config_file_is_edited() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(fx.config()).unwrap()).unwrap();
+        cfg["player_facing_topics"] = json!(["weapons", "flow"]);
+        std::fs::write(fx.config(), cfg.to_string()).unwrap();
+        assert_refused_as_stale(&fx);
+        build_cmd(fx.db.as_ref(), CORP, &fx.config()).unwrap();
+        assert_passes(&fx);
+    }
+
+    #[tokio::test]
+    async fn kb_fact_require_refuses_after_a_claims_file_is_edited() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        std::fs::write(
+            fx.config().with_file_name("claims.json"),
+            json!({"format": 1, "checks": [
+                {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000", "0x00100a"]}}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_refused_as_stale(&fx);
+        build_cmd(fx.db.as_ref(), CORP, &fx.config()).unwrap();
+        assert_passes(&fx);
+    }
+
+    #[tokio::test]
+    async fn mcp_fact_tool_refuses_a_verified_fact_after_a_run_is_registered() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let other = RunSpec::new("r2", CART).executes_in(0, &[0x1014], 30);
+        let dir = other.write(&fx.scratch.path().join("runs"));
+        runs_add(fx.db.as_ref(), CORP, &[dir]).unwrap();
+        let data = call(
+            &fx,
+            "fact",
+            json!({"corpus_id": CORP, "fact": "routine.weapon", "require_status": "verified"}),
+        )
+        .await;
+        assert_eq!(data["refused"]["status"], "stale", "{data}");
     }
 }

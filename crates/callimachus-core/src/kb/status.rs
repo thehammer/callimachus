@@ -269,25 +269,33 @@ impl Evaluator<'_> {
         let mut vars = check.variables(self.input.config);
         vars.extend(depends_on.iter().cloned());
         e.variables = vars.iter().cloned().collect();
-        let (below, evaluable) = self.observe(e, check, &vars);
+        let (below, above, evaluable) = self.observe(e, check, &vars);
         e.evidence.sort();
         e.status = final_status(e.base, &e.evidence);
         self.summarize(e);
-        review_check(e, check, below, evaluable, !self.runs.is_empty(), review);
+        review_check(
+            e,
+            check,
+            (below, above),
+            evaluable,
+            !self.runs.is_empty(),
+            review,
+        );
     }
 
     /// Run the check over every run, appending evidence and not-evaluable
-    /// runs to `e`. Returns the highest unperturbed `below` and the number of
-    /// runs that could evaluate the check.
+    /// runs to `e`. Returns the highest unperturbed `below` and `above` and
+    /// the number of runs that could evaluate the check.
     fn observe(
         &self,
         e: &mut ClaimEntry,
         check: &Check,
         vars: &BTreeSet<String>,
-    ) -> (Option<u32>, usize) {
+    ) -> (Option<u32>, Option<u32>, usize) {
         let mask = self.s.address_mask;
         let empty = BTreeMap::new();
         let mut below: Option<u32> = None;
+        let mut above: Option<u32> = None;
         let mut evaluable = 0;
         for run in &self.runs {
             let named = self
@@ -319,6 +327,9 @@ impl Evaluator<'_> {
             if !perturbed && let Some(h) = outcome.below {
                 below = Some(below.map_or(h, |b| b.max(h)));
             }
+            if !perturbed && let Some(h) = outcome.above {
+                above = Some(above.map_or(h, |b| b.max(h)));
+            }
             for o in outcome.observations {
                 e.evidence.push(EvidenceRecord {
                     effect: o.effect,
@@ -337,7 +348,7 @@ impl Evaluator<'_> {
                 });
             }
         }
-        (below, evaluable)
+        (below, above, evaluable)
     }
 
     /// Supporting runs and states and perturbed runs, from the evidence.
@@ -381,12 +392,22 @@ impl Evaluator<'_> {
 fn review_check(
     e: &ClaimEntry,
     check: &Check,
-    below: Option<u32>,
+    (below, above): (Option<u32>, Option<u32>),
     evaluable: usize,
     any_run: bool,
     review: &mut Vec<ReviewItem>,
 ) {
     let counted = e.evidence.iter().any(|r| !r.perturbed);
+    if let Some(h) = above {
+        let count = check.claimed_count().unwrap_or(0);
+        review.push(ReviewItem {
+            kind: "table-count-above".into(),
+            subject: e.id.clone(),
+            detail: format!(
+                "an edge from a reader reaches index {h}, at or beyond the claimed count {count}; reader edges can be direct calls rather than dispatches, so this is not a contradiction"
+            ),
+        });
+    }
     if let (Some(h), false) = (below, counted) {
         let count = check.claimed_count().unwrap_or(0);
         review.push(ReviewItem {
@@ -410,7 +431,7 @@ fn review_check(
                     .join("; ")
             ),
         });
-    } else if evaluable > 0 && e.evidence.is_empty() && below.is_none() {
+    } else if evaluable > 0 && e.evidence.is_empty() && below.is_none() && above.is_none() {
         review.push(ReviewItem {
             kind: "no-observation".into(),
             subject: e.id.clone(),
@@ -655,13 +676,27 @@ fn apply_reasons(s: &mut Snapshot, reasons: &[Reason], review: &mut Vec<ReviewIt
     }
     // The same "enough reason" rule as for blocks: a player-facing routine
     // needs a `shown` or `waiver` reason; an inferred one alone leaves it
-    // static-only, needing a reason.
+    // static-only, needing a reason. A routine is unreached only with a
+    // routine-level reason that is enough, or when every one of its blocks
+    // has a reason that is enough: a reason for one block does not move the
+    // whole routine.
     for r in &mut s.routines {
-        r.unreached = !r.reached
-            && r.reasons
+        let routine_level = r
+            .reasons
+            .iter()
+            .any(|g| g.kind == "routine" && basis_enough(&g.basis, r.player_facing));
+        let every_block = !r.blocks.is_empty()
+            && r.blocks
                 .iter()
-                .any(|g| !r.player_facing || g.basis == "shown" || g.basis == "waiver");
+                .all(|&b| reason_enough(&s.blocks[b], r.player_facing));
+        r.unreached = !r.reached && (routine_level || every_block);
     }
+}
+
+/// True when a reason of this basis is enough: `shown` or `waiver` in a
+/// player-facing routine, any basis elsewhere.
+fn basis_enough(basis: &str, player_facing: bool) -> bool {
+    !player_facing || basis == "shown" || basis == "waiver"
 }
 
 /// True when a static-only block has a reason that is enough: `shown` or
@@ -669,6 +704,6 @@ fn apply_reasons(s: &mut Snapshot, reasons: &[Reason], review: &mut Vec<ReviewIt
 pub fn reason_enough(block: &Block, player_facing: bool) -> bool {
     match &block.reason {
         None => false,
-        Some(r) => !player_facing || r.basis == "shown" || r.basis == "waiver",
+        Some(r) => basis_enough(&r.basis, player_facing),
     }
 }

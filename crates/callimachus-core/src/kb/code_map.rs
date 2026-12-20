@@ -34,6 +34,10 @@ pub struct CodeFunction {
     pub ranges: Vec<(u64, u64)>,
     /// True when the routine has usable decompiled source.
     pub has_c: bool,
+    /// True when the exporter discovered the routine as an interrupt or reset
+    /// vector target (`discovered_by` holds `vector`).
+    #[serde(default)]
+    pub vector: bool,
 }
 
 /// One basic block.

@@ -222,16 +222,18 @@ pub fn read_run_id(dir: &Path) -> Result<String, String> {
 /// `hash mismatch: <file>`, `cartridge differs`, `malformed: <file>:<line>`,
 /// `unsupported format N` or `unsupported kind K`.
 pub fn load_run(dir: &Path, cartridge_sha256: Option<&str>) -> Result<EvidenceRun, String> {
-    load_run_with(dir, cartridge_sha256, &NoCache).map(|(run, _)| run)
+    load_run_with(dir, cartridge_sha256, &NoCache, false).map(|(run, _)| run)
 }
 
 /// [`load_run`] with a parse cache. The data files are parsed from the same
 /// bytes that were hashed; the flag is true when they were parsed (a cache
-/// miss).
+/// miss). With `verify`, every listed file is re-hashed and the cache's
+/// (size, mtime) shortcut is ignored.
 pub fn load_run_with(
     dir: &Path,
     cartridge_sha256: Option<&str>,
     cache: &dyn RunDataCache,
+    verify: bool,
 ) -> Result<(EvidenceRun, bool), String> {
     if !dir.is_dir() {
         return Err("missing: run folder".into());
@@ -333,6 +335,7 @@ pub fn load_run_with(
         let (size, mtime_ns) = (meta.len(), mtime_ns(&meta));
         let settled = cached
             .as_ref()
+            .filter(|_| !verify)
             .and_then(|c| c.stats.get(name))
             .filter(|st| {
                 st.size == size
@@ -392,13 +395,21 @@ pub fn load_run_with(
             (Arc::new(d), false)
         }
         None => {
-            // Files verified by stat alone were not read; parsing needs them.
+            // Files verified by stat alone were not read; parsing needs them,
+            // and what is parsed must be what was verified: hash the bytes
+            // about to be parsed instead of trusting the stat.
             for name in RUN_FILES {
-                if !contents.contains_key(name) {
-                    let raw =
-                        std::fs::read(dir.join(name)).map_err(|_| format!("missing: {name}"))?;
-                    contents.insert(name, raw);
+                if contents.contains_key(name) {
+                    continue;
                 }
+                let raw = std::fs::read(dir.join(name)).map_err(|_| format!("missing: {name}"))?;
+                let digest = hex::encode(Sha256::digest(&raw));
+                let listed = &files[name];
+                if raw.len() as u64 != listed.bytes || !digest.eq_ignore_ascii_case(&listed.sha256)
+                {
+                    return Err(format!("hash mismatch: {name}"));
+                }
+                contents.insert(name, raw);
             }
             let data = Arc::new(parse_data(&contents)?);
             let body = run_codec::encode(&data);
