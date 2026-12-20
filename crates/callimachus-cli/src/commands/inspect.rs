@@ -418,6 +418,8 @@ fn coverage_text(c: &serde_json::Value) -> String {
         .unwrap_or_default();
     if !from.is_empty() {
         s.push_str(&format!("  entered from: {}\n", from.join(", ")));
+    } else if c["entered_by_interrupt"] == true {
+        s.push_str("  entered by interrupt\n");
     }
     let topics: Vec<String> = c["topics"]
         .as_array()
@@ -724,6 +726,7 @@ mod tests {
             evidence: vec![],
             notes: None,
             status: None,
+            stale: None,
             observations: vec![],
             perturbed_runs: vec![],
         };

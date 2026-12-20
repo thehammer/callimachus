@@ -21,6 +21,10 @@ pub enum KbCommand {
         /// Knowledge-base config file (JSON, format 1).
         #[arg(long)]
         config: PathBuf,
+        /// Re-hash every evidence file instead of trusting the parse cache's
+        /// size and mtime record. Use for final and acceptance builds.
+        #[arg(long)]
+        verify: bool,
     },
 
     /// Print the coverage report of the latest build.
@@ -93,7 +97,11 @@ pub fn run(cmd: KbCommand, db_arc: Arc<dyn StorageBackend>) -> Result<()> {
         KbCommand::Runs(KbRunsCommand::Remove { corpus_id, run_id }) => {
             runs_remove(db, &corpus_id, &run_id)?
         }
-        KbCommand::Build { corpus_id, config } => build_output(&db_arc, &corpus_id, &config)?,
+        KbCommand::Build {
+            corpus_id,
+            config,
+            verify,
+        } => build_output_with(&db_arc, &corpus_id, &config, verify)?,
         KbCommand::Report {
             corpus_id,
             json,
@@ -237,7 +245,19 @@ pub fn runs_remove(db: &dyn StorageBackend, corpus_id: &str, run_id: &str) -> Re
 }
 
 /// `kb build`: prints the report headline and the diff line.
+#[cfg(test)]
 pub fn build_cmd(db: &dyn StorageBackend, corpus_id: &str, config: &Path) -> Result<String> {
+    build_cmd_with(db, corpus_id, config, false)
+}
+
+/// [`build_cmd`]; with `verify`, every evidence file is re-hashed (the parse
+/// cache's size and mtime shortcut is ignored).
+pub fn build_cmd_with(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    config: &Path,
+    verify: bool,
+) -> Result<String> {
     let corpus = db.corpus_require(corpus_id)?;
     if corpus.kind != "binary-export" {
         bail!(
@@ -248,7 +268,14 @@ pub fn build_cmd(db: &dyn StorageBackend, corpus_id: &str, config: &Path) -> Res
     let code = callimachus_adapter_binexport::code_map(Path::new(&corpus.source))
         .with_context(|| format!("reading the code map of {}", corpus.source))?;
     let bytes = std::fs::read(config).with_context(|| format!("reading {}", config.display()))?;
-    let outcome = build::build(db, corpus_id, &code, &bytes, &config.display().to_string())?;
+    let outcome = build::build_with(
+        db,
+        corpus_id,
+        &code,
+        &bytes,
+        &config.display().to_string(),
+        &build::BuildOptions { verify },
+    )?;
     let text = report::report_text(&outcome.snapshot, outcome.previous.as_ref(), None);
     let mut out: String = text.lines().take(5).map(|l| format!("{l}\n")).collect();
     out.push_str(&report::diff_line(
@@ -276,12 +303,23 @@ pub fn build_cmd(db: &dyn StorageBackend, corpus_id: &str, config: &Path) -> Res
 /// What `calli kb build` prints: the build summary, then how many entities'
 /// purposes were made with a grounding that the new snapshot changed. Neither
 /// step calls an LLM.
+#[cfg(test)]
 pub fn build_output(
     db: &Arc<dyn StorageBackend>,
     corpus_id: &str,
     config: &Path,
 ) -> Result<String> {
-    let mut out = build_cmd(db.as_ref(), corpus_id, config)?;
+    build_output_with(db, corpus_id, config, false)
+}
+
+/// [`build_output`] with `--verify`.
+pub fn build_output_with(
+    db: &Arc<dyn StorageBackend>,
+    corpus_id: &str,
+    config: &Path,
+    verify: bool,
+) -> Result<String> {
+    let mut out = build_cmd_with(db.as_ref(), corpus_id, config, verify)?;
     match changed_grounding_hint(db, corpus_id) {
         Ok(Some(hint)) => {
             out.push_str(&hint);

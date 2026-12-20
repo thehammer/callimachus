@@ -308,6 +308,7 @@ impl QueryService {
                         evidence: f.evidence.clone(),
                         notes: f.notes.clone(),
                         status: None,
+                        stale: None,
                         observations: vec![],
                         perturbed_runs: vec![],
                     })

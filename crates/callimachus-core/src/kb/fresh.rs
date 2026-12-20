@@ -17,7 +17,7 @@ use crate::corrections::facts::FactRecord;
 use crate::error::Result;
 use crate::storage::StorageBackend;
 
-use super::build::evidence_root;
+use super::build::{CONFIG_PATH_KEY, evidence_root};
 use super::snapshot::{ClaimEntry, Snapshot, Status};
 
 /// The word shown for a stale status.
@@ -82,15 +82,35 @@ pub fn fact_hash(fact: &FactRecord, anchors: &[String]) -> String {
     hex::encode(Sha256::digest(body.to_string().as_bytes()))
 }
 
-/// Claim id → why its status is stale; claims not listed are current.
+/// Claim id → why its status is stale; claims not listed are current. When
+/// the build as a whole no longer matches its inputs, every status is stale.
 #[derive(Debug, Clone, Default)]
 pub struct Staleness {
+    /// Why the whole build is stale (a run added or removed, an edited config
+    /// or claims file, a build that recorded no inputs).
+    build: Option<String>,
     reasons: BTreeMap<String, String>,
 }
 
 impl Staleness {
+    /// Every status stale for one reason (the check itself could not be made).
+    pub fn all_stale(reason: String) -> Staleness {
+        Staleness {
+            build: Some(reason),
+            reasons: BTreeMap::new(),
+        }
+    }
+
+    /// Why the claim `id` is stale; `None` when it is current.
     pub fn reason(&self, id: &str) -> Option<&str> {
-        self.reasons.get(id).map(String::as_str)
+        self.build
+            .as_deref()
+            .or_else(|| self.reasons.get(id).map(String::as_str))
+    }
+
+    /// Why the whole build is stale, if it is.
+    pub fn build_reason(&self) -> Option<&str> {
+        self.build.as_deref()
     }
 
     /// The status to show and, when stale, the reason.
@@ -102,13 +122,94 @@ impl Staleness {
     }
 }
 
+impl Staleness {
+    /// The status to show for a routine's role: stale when the build is, or
+    /// when its role claim is; otherwise `status` as built.
+    pub fn shown_routine(&self, r: &super::snapshot::Routine) -> (ShownStatus, Option<&str>) {
+        match self.reason(r.role.as_deref().unwrap_or(&r.entity_id)) {
+            Some(reason) => (ShownStatus::Stale, Some(reason)),
+            None => (r.status.into(), None),
+        }
+    }
+}
+
 /// The one-line text for a stale status.
 pub fn stale_line(id: &str, reason: &str) -> String {
     format!("{id} is stale: {reason}; stale build: rebuild")
 }
 
-/// Compare the build with the facts and run folders as they are now.
+/// Why the build as a whole is out of date, comparing what it recorded with
+/// what is registered and on disk now: a run registered after the build, a
+/// run removed, an edited config or an edited (or missing) claims, checks,
+/// reasons, external-mechanics or survey file.
+fn build_staleness(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    s: &Snapshot,
+) -> Result<Option<String>> {
+    let Some(inputs) = &s.inputs else {
+        return Ok(Some(
+            "the build recorded no inputs to compare (it predates staleness checks)".into(),
+        ));
+    };
+    let now: Vec<String> = db
+        .kb_run_list(corpus_id)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(id) = now.iter().find(|id| !inputs.runs.contains(id)) {
+        return Ok(Some(format!("run {id} was registered after the build")));
+    }
+    if let Some(id) = inputs.runs.iter().find(|id| !now.contains(id)) {
+        return Ok(Some(format!("run {id} was removed after the build")));
+    }
+    let Some(config_hash) = &inputs.config else {
+        return Ok(None);
+    };
+    let corpus = db.corpus_require(corpus_id)?;
+    let Some(path) = corpus
+        .config
+        .get(CONFIG_PATH_KEY)
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+    else {
+        return Ok(Some("the build's config file is no longer recorded".into()));
+    };
+    let read = |p: &Path| std::fs::read(p).map(|b| hex::encode(Sha256::digest(b)));
+    match read(&path) {
+        Ok(h) if &h == config_hash => {}
+        Ok(_) => {
+            return Ok(Some(format!(
+                "the config {} was edited after the build",
+                path.display()
+            )));
+        }
+        Err(_) => {
+            return Ok(Some(format!(
+                "the config {} is missing since the build",
+                path.display()
+            )));
+        }
+    }
+    let base = path.parent().unwrap_or(Path::new(""));
+    for (name, then) in &inputs.files {
+        match read(&base.join(name)) {
+            Ok(h) if &h == then => {}
+            Ok(_) => {
+                return Ok(Some(format!("{name} was edited after the build")));
+            }
+            Err(_) => {
+                return Ok(Some(format!("{name} is missing since the build")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Compare the build with the facts, run folders, config and claims files as
+/// they are now.
 pub fn staleness(db: &dyn StorageBackend, corpus_id: &str, s: &Snapshot) -> Result<Staleness> {
+    let build = build_staleness(db, corpus_id, s)?;
     let engine = CorrectionsEngine::load(db, corpus_id)?;
     let live: BTreeMap<String, String> = engine
         .facts_in_corpus(corpus_id)
@@ -164,5 +265,5 @@ pub fn staleness(db: &dyn StorageBackend, corpus_id: &str, s: &Snapshot) -> Resu
             }
         }
     }
-    Ok(Staleness { reasons })
+    Ok(Staleness { build, reasons })
 }

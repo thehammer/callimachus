@@ -158,6 +158,7 @@ impl Snap {
                 state_sources: BTreeMap::new(),
                 review: vec![],
                 warnings: vec![],
+                inputs: None,
             },
         }
     }
@@ -228,6 +229,7 @@ impl Snap {
                 })
                 .collect(),
             entered_by: vec![],
+            entered_by_interrupt: false,
             runs: 1,
             poked_runs: 0,
             role: None,

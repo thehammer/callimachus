@@ -17,13 +17,14 @@ use callimachus_core::QueryService;
 use callimachus_core::corrections::CorrectionsEngine;
 use callimachus_core::corrections::fact_import::import;
 use callimachus_core::indexing::{IndexOptions, IndexPipeline};
-use callimachus_core::kb::build::{self, BuildOutcome};
+use callimachus_core::kb::build::{self, BuildOptions, BuildOutcome};
 use callimachus_core::kb::report::{self, ExpandOptions};
 use callimachus_core::kb::snapshot::{ClaimEntry, Effect, Status};
 use callimachus_core::query::{
     CodeByStateInput, EntityEdgesInput, EntityInput, ExplainComponentInput, FactQueryInput,
     ListFactsInput,
 };
+use callimachus_core::storage::kb_store::KbRunCacheRow;
 use callimachus_core::storage::{SqliteBackend, StorageBackend};
 use callimachus_core::types::{
     Corpus, EntityPurpose, Pass, Summary, SummaryTargetKind, ToolResult,
@@ -1071,6 +1072,12 @@ async fn two_builds_with_claims_are_byte_identical_whatever_the_record_order() {
         for r in &mut s.runs {
             r.path.clear();
         }
+        // The claims file is written in a different order, so its bytes (and
+        // their digest) differ by construction; everything computed from it
+        // must not.
+        if let Some(inputs) = s.inputs.as_mut() {
+            inputs.files.clear();
+        }
         s
     };
     assert_eq!(
@@ -1447,4 +1454,450 @@ async fn a_data_file_changed_without_updating_run_json_is_unresolved_even_when_c
             .unwrap()
             .reached
     );
+}
+
+// ── A stale build: runs, config and claims files ─────────────────────────────
+
+/// `routine.weapon` verified by r1; r2 registered too; the config names a
+/// claims file and a reasons file, so every kind of input exists on disk.
+async fn built_from_files() -> Fx {
+    let fx = Fx::new().await;
+    fx.write_kb(
+        Some(json!({"format": 1, "checks": [
+            {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000"]}}}
+        ]})),
+        Some(json!({"format": 1, "reasons": [
+            {"target": "0x002000", "kind": "routine", "basis": "inferred",
+             "reason": "only called by a removed menu"}
+        ]})),
+    );
+    fx.register(&r1());
+    fx.register(&r2());
+    fx.build();
+    fx
+}
+
+/// A third run, registered after the build.
+fn r3() -> RunSpec {
+    RunSpec::new("r3", CART).executes(&[0x2000], 5)
+}
+
+/// Every status is refused as stale, in `fact`, in `list_facts`, and shown as
+/// stale when no status is required; a fact that was already verified is not
+/// let through.
+fn assert_build_is_stale(fx: &Fx) {
+    let v = ask_fact(fx, "routine.weapon", Some("verified"));
+    assert_refused_stale(&v, "routine.weapon", "");
+    let plain = ask_fact(fx, "routine.weapon", None);
+    assert_eq!(plain["status"], "stale", "{plain}");
+    assert_eq!(plain["build_status"], "verified", "{plain}");
+    assert!(
+        plain["stale"].as_str().is_some_and(|s| !s.is_empty()),
+        "{plain}"
+    );
+    let out = list_all(fx, Some("verified"));
+    assert_refused_stale(
+        &list_item(&out, "routine.weapon").clone(),
+        "routine.weapon",
+        "",
+    );
+    // A fact that never was verified is stale too, not merely "inferred".
+    let out = list_all(fx, Some("inferred"));
+    assert_refused_stale(&list_item(&out, "var.flow").clone(), "var.flow", "");
+}
+
+fn assert_build_is_current(fx: &Fx) {
+    let v = ask_fact(fx, "routine.weapon", Some("verified"));
+    assert_eq!(v["status"], "verified", "{v}");
+    let out = list_all(fx, Some("verified"));
+    assert_eq!(list_item(&out, "routine.weapon")["status"], "verified");
+}
+
+#[tokio::test]
+async fn a_build_made_from_files_is_current_until_something_it_read_changes() {
+    let fx = built_from_files().await;
+    assert_build_is_current(&fx);
+}
+
+#[tokio::test]
+async fn a_run_registered_after_the_build_makes_every_status_stale() {
+    let fx = built_from_files().await;
+    fx.register(&r3());
+    assert_build_is_stale(&fx);
+    fx.build();
+    assert_build_is_current(&fx);
+}
+
+#[tokio::test]
+async fn a_run_removed_after_the_build_makes_every_status_stale() {
+    // r2 backs none of routine.weapon's observations: only the registry changed.
+    let fx = built_from_files().await;
+    assert!(fx.db.kb_run_remove(CORP, "r2").unwrap());
+    assert_build_is_stale(&fx);
+    fx.build();
+    assert_build_is_current(&fx);
+}
+
+#[tokio::test]
+async fn an_edited_config_file_makes_every_status_stale() {
+    let fx = built_from_files().await;
+    let path = fx.config_path();
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["player_facing_topics"] = json!(["weapons", "flow"]);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    assert_build_is_stale(&fx);
+    fx.build();
+    assert_build_is_current(&fx);
+}
+
+#[tokio::test]
+async fn an_edited_claims_file_makes_every_status_stale() {
+    let fx = built_from_files().await;
+    std::fs::write(
+        fx.kb_dir().join("claims.json"),
+        json!({"format": 1, "checks": [
+            {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000", "0x001014"]}}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert_build_is_stale(&fx);
+    fx.build();
+    assert_build_is_current(&fx);
+}
+
+#[tokio::test]
+async fn an_edited_reasons_file_makes_every_status_stale() {
+    let fx = built_from_files().await;
+    std::fs::write(
+        fx.kb_dir().join("reasons.json"),
+        json!({"format": 1, "reasons": [
+            {"target": "0x002000", "kind": "routine", "basis": "waiver",
+             "reason": "dead code", "by": "owner"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert_build_is_stale(&fx);
+    fx.build();
+    assert_build_is_current(&fx);
+}
+
+// ── Stale statuses on the other query surfaces ───────────────────────────────
+
+/// Weapon verified (and a writer of the variable, which has facts and claims
+/// about it) from r1 alone.
+async fn built_for_surfaces() -> Fx {
+    let fx = Fx::with(true, vec![routine_fact(), flow_fact()]).await;
+    fx.write_kb(Some(weapon_claims()), None);
+    fx.register(&r1());
+    fx.build();
+    fx
+}
+
+fn explain_json(fx: &Fx) -> Value {
+    let input: ExplainComponentInput = serde_json::from_value(json!({
+        "corpus_id": CORP, "entity_id": fx.entity_id("weapon"),
+        "module_prefix": null, "max_depth": null, "topic": "weapons"
+    }))
+    .unwrap();
+    serde_json::to_value(ok(fx.query().explain_component(input))).unwrap()
+}
+
+fn all_claim_statuses(claims: &Value) -> Vec<String> {
+    claims
+        .as_array()
+        .unwrap_or_else(|| panic!("{claims}"))
+        .iter()
+        .map(|c| c["status"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_entity_tool_shows_the_recorded_statuses_while_the_build_is_current() {
+    let fx = built_for_surfaces().await;
+    let e = fx.entity_json("weapon");
+    let fact = e["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "routine.weapon")
+        .unwrap();
+    assert_eq!(fact["status"], "verified", "{e}");
+    assert_eq!(e["routine_status"]["status"], "verified", "{e}");
+    assert!(
+        all_claim_statuses(&e["claims"])
+            .iter()
+            .any(|s| s == "contradicted"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn the_entity_tool_shows_stale_instead_of_the_recorded_status_after_a_run_is_registered() {
+    let fx = built_for_surfaces().await;
+    fx.register(&r2());
+    let e = fx.entity_json("weapon");
+    let fact = e["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "routine.weapon")
+        .unwrap_or_else(|| panic!("{e}"));
+    assert_eq!(fact["status"], "stale", "{fact}");
+    assert!(
+        fact["stale"].as_str().is_some_and(|s| !s.is_empty()),
+        "a stale status says why: {fact}"
+    );
+    assert_eq!(e["routine_status"]["status"], "stale", "{e}");
+    let statuses = all_claim_statuses(&e["claims"]);
+    assert!(!statuses.is_empty(), "{e}");
+    assert!(statuses.iter().all(|s| s == "stale"), "{statuses:?}");
+    // Rebuilding makes the statuses real again.
+    fx.build();
+    let e = fx.entity_json("weapon");
+    assert_eq!(e["routine_status"]["status"], "verified", "{e}");
+}
+
+#[tokio::test]
+async fn explain_component_shows_the_recorded_statuses_while_the_build_is_current() {
+    let fx = built_for_surfaces().await;
+    let kb = explain_json(&fx)["kb"].clone();
+    let routine = kb["routines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "weapon")
+        .unwrap_or_else(|| panic!("{kb}"));
+    assert_eq!(routine["status"], "verified", "{kb}");
+    assert!(
+        all_claim_statuses(&kb["claims"])
+            .iter()
+            .any(|s| s == "contradicted"),
+        "{kb}"
+    );
+}
+
+#[tokio::test]
+async fn explain_component_shows_stale_instead_of_the_recorded_status_after_a_run_is_registered() {
+    let fx = built_for_surfaces().await;
+    fx.register(&r2());
+    let kb = explain_json(&fx)["kb"].clone();
+    let routine = kb["routines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "weapon")
+        .unwrap_or_else(|| panic!("{kb}"));
+    assert_eq!(routine["status"], "stale", "{kb}");
+    let statuses = all_claim_statuses(&kb["claims"]);
+    assert!(!statuses.is_empty(), "{kb}");
+    assert!(statuses.iter().all(|s| s == "stale"), "{statuses:?}");
+}
+
+fn writer<'a>(obs: &'a Value, name: &str) -> &'a Value {
+    obs["writers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{obs}"))
+        .iter()
+        .find(|w| w["name"] == name)
+        .unwrap_or_else(|| panic!("{name} missing: {obs}"))
+}
+
+#[tokio::test]
+async fn entity_edges_show_the_recorded_role_status_while_the_build_is_current() {
+    let fx = built_for_surfaces().await;
+    let obs = observed_of(&fx, "RAM_ff0010");
+    assert_eq!(writer(&obs, "weapon")["role_status"], "verified", "{obs}");
+    assert!(
+        all_claim_statuses(&obs["claims"])
+            .iter()
+            .any(|s| s == "verified"),
+        "{obs}"
+    );
+}
+
+#[tokio::test]
+async fn entity_edges_show_stale_instead_of_the_recorded_status_after_a_run_is_registered() {
+    let fx = built_for_surfaces().await;
+    fx.register(&r2());
+    let obs = observed_of(&fx, "RAM_ff0010");
+    // Both the observed writer and the one never observed running.
+    assert_eq!(writer(&obs, "weapon")["role_status"], "stale", "{obs}");
+    assert_eq!(writer(&obs, "helper")["role_status"], "stale", "{obs}");
+    let statuses = all_claim_statuses(&obs["claims"]);
+    assert!(!statuses.is_empty(), "{obs}");
+    assert!(statuses.iter().all(|s| s == "stale"), "{statuses:?}");
+}
+
+// ── `kb build --verify` and a cache that cannot serve a run ──────────────────
+
+/// Set a file's modification time to `ago` seconds before now.
+fn set_mtime_ago(path: &Path, ago: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+fn mtime_of(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// Make every file of a run folder look an hour old, so the cache trusts it
+/// by size and mtime once it has been hashed.
+fn age_run_files(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        set_mtime_ago(&entry.unwrap().path(), 3600);
+    }
+}
+
+/// Change `coverage.jsonl` without changing its length or its mtime: r1's
+/// execution of 0x00100a becomes one of 0x001014 (run.json still lists the
+/// old hash).
+fn tamper_keeping_size_and_mtime(dir: &Path) {
+    let path = dir.join("coverage.jsonl");
+    let mtime = mtime_of(&path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let changed = text.replace("0x00100a", "0x001014");
+    assert_eq!(changed.len(), text.len());
+    assert_ne!(changed, text);
+    std::fs::write(&path, changed).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+fn run_state(out: &BuildOutcome, id: &str) -> Option<String> {
+    out.snapshot
+        .runs
+        .iter()
+        .find(|r| r.id == id)
+        .unwrap()
+        .unresolved
+        .clone()
+}
+
+fn build_verified(fx: &Fx) -> BuildOutcome {
+    let map = code_map(fx.bundle.path()).unwrap();
+    let path = fx.config_path();
+    let bytes = std::fs::read(&path).unwrap();
+    build::build_with(
+        fx.db.as_ref(),
+        CORP,
+        &map,
+        &bytes,
+        path.to_str().unwrap(),
+        &BuildOptions { verify: true },
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[tokio::test]
+async fn a_verified_build_notices_a_data_file_changed_behind_the_size_and_mtime_record() {
+    let fx = Fx::new().await;
+    let dir = fx.register(&r1());
+    age_run_files(&dir);
+    assert_eq!(fx.build().parsed_runs, 1);
+    tamper_keeping_size_and_mtime(&dir);
+
+    // Precondition: a normal build trusts size and mtime (the documented
+    // limit), so the change is invisible to it.
+    let normal = fx.build();
+    assert_eq!(run_state(&normal, "r1"), None);
+
+    let out = build_verified(&fx);
+    assert_eq!(
+        run_state(&out, "r1").as_deref(),
+        Some("hash mismatch: coverage.jsonl")
+    );
+    assert!(
+        !out.snapshot
+            .blocks
+            .iter()
+            .find(|b| b.start == 0x1014)
+            .unwrap()
+            .reached,
+        "the tampered bytes were not used"
+    );
+}
+
+#[tokio::test]
+async fn a_verified_build_of_untouched_runs_gives_the_same_snapshot_as_a_normal_one() {
+    let fx = Fx::new().await;
+    let dir = fx.register(&r1());
+    fx.register(&r2());
+    age_run_files(&dir);
+    let normal = fx.build();
+    let verified = build_verified(&fx);
+    assert_eq!(
+        serde_json::to_string(&normal.snapshot).unwrap(),
+        serde_json::to_string(&verified.snapshot).unwrap()
+    );
+    assert_eq!(verified.parsed_runs, 0, "the cached data still serves");
+}
+
+#[tokio::test]
+async fn an_undecodable_cache_body_never_lets_changed_bytes_be_parsed() {
+    let fx = Fx::new().await;
+    let dir = fx.register(&r1());
+    age_run_files(&dir);
+    assert_eq!(fx.build().parsed_runs, 1);
+
+    // Same key and stats, a body that does not decode.
+    let row = fx.db.kb_run_cache_get(CORP, "r1").unwrap().unwrap();
+    fx.db
+        .kb_run_cache_put(
+            CORP,
+            "r1",
+            &KbRunCacheRow {
+                data_key: row.data_key,
+                stats: row.stats,
+                body: b"not a run".to_vec(),
+            },
+        )
+        .unwrap();
+    tamper_keeping_size_and_mtime(&dir);
+
+    let out = fx.build();
+    assert_eq!(
+        run_state(&out, "r1").as_deref(),
+        Some("hash mismatch: coverage.jsonl")
+    );
+    assert!(
+        !out.snapshot
+            .blocks
+            .iter()
+            .find(|b| b.start == 0x1014)
+            .unwrap()
+            .reached
+    );
+}
+
+#[tokio::test]
+async fn an_undecodable_cache_body_with_untouched_files_is_parsed_again_and_resolves() {
+    let fx = Fx::new().await;
+    let dir = fx.register(&r1());
+    age_run_files(&dir);
+    fx.build();
+    let row = fx.db.kb_run_cache_get(CORP, "r1").unwrap().unwrap();
+    fx.db
+        .kb_run_cache_put(
+            CORP,
+            "r1",
+            &KbRunCacheRow {
+                body: b"not a run".to_vec(),
+                ..row
+            },
+        )
+        .unwrap();
+    let out = fx.build();
+    assert_eq!(run_state(&out, "r1"), None);
+    assert_eq!(out.parsed_runs, 1);
 }

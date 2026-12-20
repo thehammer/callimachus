@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::config::ANY_STATE;
+use super::fresh::ShownStatus;
 use super::snapshot::*;
 use super::status::reason_enough;
 
@@ -630,9 +631,9 @@ pub fn evidence_line(e: &EvidenceRecord) -> String {
 
 /// The status marker in text: verified is unmarked; others `(status)`, plus
 /// `(perturbed: N runs)` when perturbed observations were set aside.
-pub fn status_marker(status: Status, perturbed_runs: usize) -> String {
-    let mut m = match status {
-        Status::Verified => String::new(),
+pub fn status_marker(status: impl Into<ShownStatus>, perturbed_runs: usize) -> String {
+    let mut m = match status.into() {
+        ShownStatus::Verified => String::new(),
         other => format!(" ({other})"),
     };
     if perturbed_runs > 0 {
@@ -685,12 +686,16 @@ fn external_claims<'a>(s: &'a Snapshot, topic: Option<&'a str>) -> Vec<&'a Claim
 }
 
 /// Review kinds in report order, with their labels.
-const REVIEW_KINDS: [(&str, &str); 9] = [
+const REVIEW_KINDS: [(&str, &str); 10] = [
     (
         "confirmed-no-observation",
         "confirmed without a resolving observation",
     ),
     ("table-count-below", "table counts below the claim"),
+    (
+        "table-count-above",
+        "table counts above the claim (reader edges only)",
+    ),
     ("ambiguous-index", "ambiguous table indices"),
     ("not-evaluable", "checks not evaluable in any run"),
     ("no-observation", "checks with no observation"),
@@ -1802,6 +1807,7 @@ pub fn routine_coverage(snap: &Snapshot, r: &Routine) -> Value {
         "states": r.states,
         "first": r.first.as_ref().map(first_json),
         "entered_from": r.entered_from.iter().map(|e| json!({"from": fmt_addr(e.from), "run": e.run, "frame": e.frame})).collect::<Vec<_>>(),
+        "entered_by_interrupt": r.entered_by_interrupt,
         "topics": r.topics,
         "player_facing": r.player_facing,
         "runs": r.runs,

@@ -24,6 +24,17 @@ starting any significant work. Each phase has a defined scope; don't expand phas
 - Tests live next to the code (`#[cfg(test)]` modules) or in `tests/`
 - Behavioral tests only — test what the system does, not how
 
+## Slow tests
+
+Tests marked `#[ignore]` are skipped by `cargo test`. CI has no nightly or manual job, so run
+the ones that guard a property by hand before changing the code they cover. The knowledge-base
+no-op rebuild time pin (a rebuild with nothing changed must scale at most linearly with the
+number of routines; it builds 1,000 and 2,000 functions) is run with:
+
+```bash
+cargo test --release -p callimachus-core --test observed_stability -- --ignored a_no_op_rebuild_takes_time
+```
+
 ## Adding an adapter
 
 Adapters implement the `SourceAdapter` trait from `callimachus-core`. See

@@ -364,7 +364,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
 
     let (mut hidden, region_pcs) = group_hidden_regions(observed.hidden_pcs, functions);
     let routine_blocks = routine_blocks(&blocks);
-    let (routine_entries, dispatch) = trace_edges(
+    let (routine_entries, dispatch, interrupt_entered) = trace_edges(
         &resolved,
         code,
         &func_index,
@@ -381,6 +381,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         &observed.observations,
         &summaries,
         routine_entries,
+        &interrupt_entered,
     );
 
     let mid_block = mid_blocks(observed.mid, &blocks);
@@ -425,6 +426,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
             .collect(),
         review: Vec::new(),
         warnings: Vec::new(),
+        inputs: None,
     }
 }
 
@@ -1061,7 +1063,16 @@ fn group_hidden_regions(
 // ── Edges: routine entries, region entries, dispatch ───────────────────────
 
 /// Walk the runs' edges. Sets `entered_from`/`entry` on `hidden` regions and
-/// returns the entering edges per routine plus dispatch-table observations.
+/// returns the entering edges per routine, dispatch-table observations and
+/// the routines that an interrupt entered.
+///
+/// An edge whose source is an interrupted instruction is not a call. The
+/// capture format records an interrupt as an edge from the interrupted
+/// instruction to the handler's entry, so such an edge enters a routine the
+/// exporter discovered as a vector target, from an instruction that is not
+/// the last of its basic block (control transfers end a block). It is left
+/// out of the entering edges and noted in the returned set. A source the code
+/// map has no block for cannot be told from a call and stays one.
 fn trace_edges(
     resolved: &[&EvidenceRun],
     code: &CodeMap,
@@ -1070,9 +1081,25 @@ fn trace_edges(
     routine_blocks: &RoutineBlocks,
     hidden: &mut [HiddenRegion],
     region_pcs: &[Vec<u64>],
-) -> (BTreeMap<u64, EntryMap>, Vec<DispatchObservation>) {
+) -> (
+    BTreeMap<u64, EntryMap>,
+    Vec<DispatchObservation>,
+    BTreeSet<u64>,
+) {
     let functions = &code.functions;
     let mut routine_entries: BTreeMap<u64, EntryMap> = BTreeMap::new();
+    let mut interrupt_entered: BTreeSet<u64> = BTreeSet::new();
+    // (start, end, last instruction) of each block, by start.
+    let spans: Vec<(u64, u64, u64)> = code
+        .blocks
+        .iter()
+        .flatten()
+        .map(|b| (b.start, b.end, b.last))
+        .collect();
+    let is_interrupted = |pc: u64| {
+        let i = spans.partition_point(|s| s.0 <= pc);
+        i > 0 && spans[i - 1].1 >= pc && spans[i - 1].2 != pc
+    };
     let mut region_entries: BTreeMap<usize, EntryMap> = BTreeMap::new();
     let mut dispatch_targets: BTreeMap<u64, Vec<(usize, u32)>> = BTreeMap::new();
     let code_tables: Vec<_> = code
@@ -1093,6 +1120,10 @@ fn trace_edges(
     let mut reader_hits: Vec<(usize, u32, u64, &str, u64)> = Vec::new();
     // (table, target) entered from code that does not read the table.
     let mut directly_entered: BTreeSet<(usize, u64)> = BTreeSet::new();
+    // (table, target) → the distinct instructions of readers that enter the
+    // target. A dispatch is one instruction; a second one is a path that is
+    // not the dispatch (a direct call from the reader itself).
+    let mut reader_sources: BTreeMap<(usize, u64), BTreeSet<u64>> = BTreeMap::new();
     // Per table: run → (highest index, first frame it dispatched there).
     let mut dispatch_runs: Vec<BTreeMap<String, (u32, u64)>> =
         vec![BTreeMap::new(); code_tables.len()];
@@ -1121,13 +1152,17 @@ fn trace_edges(
             if let Some(&fi) = func_index.get(&e.to)
                 && !inside_routine(&functions[fi], e.from)
             {
-                keep_earliest(
-                    routine_entries.entry(e.to).or_default(),
-                    e.from,
-                    e.to,
-                    &run.id,
-                    e.first,
-                );
+                if functions[fi].vector && is_interrupted(e.from) {
+                    interrupt_entered.insert(e.to);
+                } else {
+                    keep_earliest(
+                        routine_entries.entry(e.to).or_default(),
+                        e.from,
+                        e.to,
+                        &run.id,
+                        e.first,
+                    );
+                }
             }
             if let Some(ri) = region_of(e.to)
                 && region_of(e.from) != Some(ri)
@@ -1143,6 +1178,7 @@ fn trace_edges(
             if let Some(hits) = dispatch_targets.get(&e.to) {
                 for &(ti, i) in hits {
                     if in_reader(ti, e.from) {
+                        reader_sources.entry((ti, e.to)).or_default().insert(e.from);
                         reader_hits.push((ti, i, e.to, run.id.as_str(), e.first));
                     } else {
                         // Entered by code that does not read the table: a
@@ -1153,16 +1189,20 @@ fn trace_edges(
             }
         }
     }
-    // An index is observed only when its target is unique in the table and
-    // the routine at that target is not also entered directly. Otherwise the
-    // entry cannot be told from padding or a direct call: an ambiguous index.
+    // An index is observed only when its target is unique in the table, the
+    // routine at that target is not also entered directly, and the readers
+    // enter it from one instruction only. Otherwise the entry cannot be told
+    // from padding or a direct call: an ambiguous index.
     for (ti, i, target, run, frame) in reader_hits {
         let repeats = dispatch_targets[&target]
             .iter()
             .filter(|(t, _)| *t == ti)
             .count()
             > 1;
-        if repeats || directly_entered.contains(&(ti, target)) {
+        let several_paths = reader_sources
+            .get(&(ti, target))
+            .is_some_and(|from| from.len() > 1);
+        if repeats || several_paths || directly_entered.contains(&(ti, target)) {
             dispatch_ambiguous[ti].insert(i);
             continue;
         }
@@ -1204,7 +1244,7 @@ fn trace_edges(
                 .collect(),
         })
         .collect();
-    (routine_entries, dispatch)
+    (routine_entries, dispatch, interrupt_entered)
 }
 
 // ── Topics ──────────────────────────────────────────────────────────────────
@@ -1296,6 +1336,7 @@ fn build_routines(
     observations: &[RunObservations],
     summaries: &[RunSummary],
     mut routine_entries: BTreeMap<u64, EntryMap>,
+    interrupt_entered: &BTreeSet<u64>,
 ) -> Vec<Routine> {
     let config = input.config;
     let (topics_of_entity, edge_topics) = topic_maps(input);
@@ -1374,6 +1415,7 @@ fn build_routines(
             player_facing,
             states,
             first,
+            entered_by_interrupt: entries.is_empty() && interrupt_entered.contains(&f.address),
             entered_by: callers_of(&entries, f.address, &lookup),
             entered_from: entered_list(entries),
             runs: run_set.len() as u32,

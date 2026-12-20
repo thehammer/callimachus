@@ -415,6 +415,10 @@ pub struct Outcome {
     /// `table_count` only: the run's highest index, below `count - 1`
     /// (a review item, not a contradiction).
     pub below: Option<u32>,
+    /// `table_count` only: the run's highest index, at or beyond `count`
+    /// (a review item: dispatch evidence from reader edges is never a
+    /// contradiction).
+    pub above: Option<u32>,
 }
 
 /// Observations of one effect in one run, merged into one record.
@@ -591,7 +595,7 @@ impl Check {
         // outside the condition.
         Ok(Outcome {
             observations: Acc::verdict(against, support, "coverage.jsonl", "rows"),
-            below: None,
+            ..Outcome::default()
         })
     }
 }
@@ -653,7 +657,7 @@ fn eval_transition(
     ));
     Ok(Outcome {
         observations,
-        below: None,
+        ..Outcome::default()
     })
 }
 
@@ -709,7 +713,7 @@ fn eval_within(
     }
     Ok(Outcome {
         observations: Acc::verdict(against, support, "timeline.jsonl", "segments"),
-        below: None,
+        ..Outcome::default()
     })
 }
 
@@ -744,15 +748,13 @@ fn eval_table(
         detail,
     };
     Ok(if h >= count {
+        // An edge from a reader to a table target can be a direct call, not
+        // a dispatch, and the edge data cannot tell which: reader edges alone
+        // never contradict a count. The index is a review item.
         Outcome {
-            observations: vec![obs(
-                Effect::Contradicts,
-                format!(
-                    "dispatch to index {h} beyond the claimed count {count}, frame {}",
-                    dr.frame
-                ),
-            )],
-            below: None,
+            observations: vec![],
+            above: Some(dr.highest),
+            ..Outcome::default()
         }
     } else if h + 1 == count {
         Outcome {
@@ -763,12 +765,13 @@ fn eval_table(
                     dr.frame
                 ),
             )],
-            below: None,
+            ..Outcome::default()
         }
     } else {
         Outcome {
             observations: vec![],
             below: Some(dr.highest),
+            ..Outcome::default()
         }
     })
 }

@@ -1,3 +1,4 @@
+use crate::kb::fresh::ShownStatus;
 use crate::kb::snapshot::{EvidenceRecord, Status};
 use crate::types::{Edge, Entity, Location};
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,10 @@ pub struct EntityFact {
     /// The fact's status in the latest knowledge-base build (`None` when the
     /// corpus has no build).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<Status>,
+    pub status: Option<ShownStatus>,
+    /// Why the status is `stale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<String>,
     /// The observations behind the status (counted and perturbed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<EvidenceRecord>,
@@ -45,7 +49,10 @@ pub struct EntityClaim {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
     pub text: String,
-    pub status: Status,
+    pub status: ShownStatus,
+    /// Why the status is `stale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<EvidenceRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

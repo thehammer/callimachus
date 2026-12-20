@@ -245,6 +245,7 @@ mod tests {
             evidence: vec![],
             notes: None,
             status: None,
+            stale: None,
             observations: vec![],
             perturbed_runs: vec![],
         }
