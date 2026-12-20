@@ -142,6 +142,13 @@ pub enum HistoryCommand {
     },
 }
 
+impl HistoryCommand {
+    /// True when the command only reads the store (a dry-run prune).
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, HistoryCommand::Prune { dry_run: true, .. })
+    }
+}
+
 /// Dispatch a `HistoryCommand`.
 pub async fn run(
     sub: HistoryCommand,

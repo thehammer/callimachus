@@ -299,6 +299,9 @@ impl StorageBackend for PostgresBackend {
     fn correction_list(&self, _corpus_id: &str) -> Result<Vec<Correction>> {
         Err(unimplemented())
     }
+    fn correction_fingerprint(&self, _corpus_id: &str) -> Result<String> {
+        Err(unimplemented())
+    }
     fn correction_list_for_collection(&self, _collection_id: &str) -> Result<Vec<Correction>> {
         Err(unimplemented())
     }

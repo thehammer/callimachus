@@ -113,6 +113,9 @@ fn signed_tenths(t: i128) -> String {
 pub struct ExpandOptions {
     pub topic: Option<String>,
     pub player_facing: bool,
+    /// `blocks.needs-reason` only: keep routines with one of these basis
+    /// kinds (`write`, `table`, `read`, `callee`, `fact`); empty keeps all.
+    pub basis: Vec<String>,
     pub limit: Option<usize>,
 }
 
@@ -438,7 +441,12 @@ fn shown_topics(s: &Snapshot, topic: Option<&str>) -> Vec<String> {
     let set: BTreeSet<&str> = s
         .routines
         .iter()
-        .flat_map(|r| r.topics.iter().map(|t| t.topic.as_str()))
+        .flat_map(|r| {
+            r.topics
+                .iter()
+                .map(|t| t.topic.as_str())
+                .chain(r.player_facing_basis.iter().map(|b| b.topic.as_str()))
+        })
         .filter(|t| topic.is_none_or(|x| x == *t))
         .collect();
     set.into_iter().map(str::to_string).collect()
@@ -805,6 +813,12 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
         }
         out.push('\n');
     }
+    if !s.player_facing_exempt.is_empty() {
+        out.push_str(&format!(
+            "exempted from player-facing: {}\n\n",
+            s.player_facing_exempt.join(", ")
+        ));
+    }
 
     // 1. Contradicted claims, each with its contradicting observations.
     let contradicted: Vec<&ClaimEntry> = claims_in(s, topic)
@@ -1159,6 +1173,7 @@ pub fn report_json(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
             "poked": expandable(c.poked, "runs.poked"),
         },
         "topics": topic_rows,
+        "player_facing_exempt": s.player_facing_exempt,
         "contradicted_claims": contradicted,
         "external_mechanics": external,
         "player_facing_static_only": {
@@ -1337,6 +1352,13 @@ pub fn expand_with(
             .collect(),
         "blocks.needs-reason" => player_facing_split(s, topic)
             .into_iter()
+            .filter(|p| {
+                opts.basis.is_empty()
+                    || p.routine
+                        .player_facing_basis
+                        .iter()
+                        .any(|b| opts.basis.contains(&b.kind))
+            })
             .flat_map(|p| {
                 p.needs.into_iter().map(move |b| {
                     json!({
@@ -1835,8 +1857,17 @@ pub struct SeedsMerge {
 /// entry carries `first_round`; the file carries the current `round`. The round
 /// advances only when this call adds a seed.
 ///
+/// `newly_failed` holds addresses (as `fmt_addr` keys) the decompiler reported
+/// it could not make a routine; any seed there moves to the failed list.
+/// When no seed is left active the caller must write nothing (the decompiler
+/// refuses an empty seeds file): `SeedsMerge::active` is 0.
+///
 /// `None` when there is nothing to write: no prior file and no hidden code.
-pub fn merge_seeds(snap: &Snapshot, prior: Option<&Value>) -> Option<SeedsMerge> {
+pub fn merge_seeds(
+    snap: &Snapshot,
+    prior: Option<&Value>,
+    newly_failed: &BTreeSet<String>,
+) -> Option<SeedsMerge> {
     let entry = |v: &Value| -> Option<(String, Value)> {
         let addr = v.get("address")?.as_str()?;
         let key = fmt_addr(parse_address(addr)?);
@@ -1868,6 +1899,11 @@ pub fn merge_seeds(snap: &Snapshot, prior: Option<&Value>) -> Option<SeedsMerge>
             failed.insert(key, v);
         } else {
             active.insert(key, v);
+        }
+    }
+    for key in newly_failed {
+        if let Some(v) = active.remove(key) {
+            failed.insert(key.clone(), v);
         }
     }
     let mut new = 0;

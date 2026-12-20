@@ -1,6 +1,7 @@
 //! `calli kb …`: evidence runs, the coverage build, the report, expansions
 //! and code seeds. See `docs/knowledge-base.md`. Nothing here calls an LLM.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,6 +48,10 @@ pub enum KbCommand {
         /// Only routines in player-facing topics.
         #[arg(long)]
         player_facing: bool,
+        /// With `blocks.needs-reason`: only routines player-facing by one of
+        /// these bases (write, table, read, callee, fact), comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        basis: Vec<String>,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -72,6 +77,10 @@ pub enum KbCommand {
         corpus_id: String,
         #[arg(long)]
         out: PathBuf,
+        /// A decompile manifest: its failed targets are marked `failed: true`
+        /// in the seeds, listed once and no longer fed to the decompiler.
+        #[arg(long)]
+        failed_from: Option<PathBuf>,
     },
 }
 
@@ -127,6 +136,7 @@ pub fn run(cmd: KbCommand, db_arc: Arc<dyn StorageBackend>) -> Result<()> {
             key,
             topic,
             player_facing,
+            basis,
             json,
             limit,
         } => show_cmd(
@@ -136,11 +146,16 @@ pub fn run(cmd: KbCommand, db_arc: Arc<dyn StorageBackend>) -> Result<()> {
             &report::ExpandOptions {
                 topic,
                 player_facing,
+                basis,
                 limit,
             },
             json,
         )?,
-        KbCommand::Seeds { corpus_id, out } => seeds_cmd(db, &corpus_id, &out)?,
+        KbCommand::Seeds {
+            corpus_id,
+            out,
+            failed_from,
+        } => seeds_cmd(db, &corpus_id, &out, failed_from.as_deref())?,
         KbCommand::Fact {
             corpus_id,
             fact,
@@ -458,7 +473,16 @@ pub fn about_cmd(
 /// seeds of earlier rounds, they are kept and the new hidden regions are added,
 /// so `decompile --seeds` converges. Stop when a round adds no seed, or only
 /// failed ones (see `docs/knowledge-base.md`).
-pub fn seeds_cmd(db: &dyn StorageBackend, corpus_id: &str, out: &Path) -> Result<String> {
+pub fn seeds_cmd(
+    db: &dyn StorageBackend,
+    corpus_id: &str,
+    out: &Path,
+    failed_from: Option<&Path>,
+) -> Result<String> {
+    let newly_failed = match failed_from {
+        Some(p) => failed_targets(p)?,
+        None => BTreeSet::new(),
+    };
     let (s, _) = latest(db, corpus_id)?;
     let prior: Option<serde_json::Value> = match std::fs::read_to_string(out) {
         Ok(text) => Some(
@@ -468,9 +492,15 @@ pub fn seeds_cmd(db: &dyn StorageBackend, corpus_id: &str, out: &Path) -> Result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", out.display())),
     };
-    let Some(m) = report::merge_seeds(&s, prior.as_ref()) else {
+    let Some(m) = report::merge_seeds(&s, prior.as_ref(), &newly_failed) else {
         return Ok("no hidden code to seed (regions inside a routine range are review items); no seeds file written\n".into());
     };
+    if m.active == 0 {
+        return Ok(format!(
+            "every seed could not be made a routine ({} failed); no seeds file written, the loop has converged, stop\n",
+            m.failed
+        ));
+    }
     std::fs::write(out, format!("{}\n", serde_json::to_string_pretty(&m.file)?))
         .with_context(|| format!("writing {}", out.display()))?;
     let mut msg = format!(
@@ -484,4 +514,36 @@ pub fn seeds_cmd(db: &dyn StorageBackend, corpus_id: &str, out: &Path) -> Result
         msg.push_str("no new seeds: the loop has converged, stop\n");
     }
     Ok(msg)
+}
+
+/// The failed targets of a decompile manifest: the addresses under its
+/// `failed` (or `failed_targets`) array, each a string or an object with an
+/// `address` or `target` string. Keys are normalised like seed addresses.
+fn failed_targets(path: &Path) -> Result<BTreeSet<String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading decompile manifest {}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not a decompile manifest", path.display()))?;
+    let list = ["failed", "failed_targets"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(|a| a.as_array()))
+        .with_context(|| {
+            format!(
+                "{} has no `failed` or `failed_targets` list",
+                path.display()
+            )
+        })?;
+    let mut out = BTreeSet::new();
+    for item in list {
+        let addr = item.as_str().or_else(|| {
+            ["address", "target"]
+                .iter()
+                .find_map(|k| item.get(k).and_then(|a| a.as_str()))
+        });
+        let a = addr
+            .and_then(callimachus_core::corrections::address::parse_address)
+            .with_context(|| format!("failed target {item} is not an address"))?;
+        out.insert(callimachus_core::kb::snapshot::fmt_addr(a));
+    }
+    Ok(out)
 }

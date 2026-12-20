@@ -108,6 +108,9 @@ A local JSON file passed to `calli kb build --config`:
 ```
 
 - `player_facing_topics`: routines with any of these topics are player-facing.
+- `player_facing_exempt` (optional): variable fact ids whose reads and writes never make a
+  routine player-facing, for widely shared state such as a global timer. The report lists them
+  as `exempted from player-facing`.
 - `program_spaces` (optional, default `["rom"]`): fact address spaces that lie in the program
   image, for the byte classes below.
 - `states`: named states. `any` is reserved (observed in any state); names must be unique.
@@ -221,7 +224,8 @@ static `reads`, `writes` and `uses_table` edges count.
 
 It also covers **callees**: a routine called (`calls` edge), directly or through one more
 call (depth 2, `PF_CALLEE_DEPTH`), by a player-facing routine is player-facing when it touches
-state that has any topic, read, write or table. The spread stops at two hops from a routine
+state of a **player-facing** topic, read, write or table (state of a topic that is not
+player-facing, or of an exempted variable, does not count). The spread stops at two hops from a routine
 that touches player-facing state itself, so a helper shared across the program does not turn
 everything player-facing.
 
@@ -229,8 +233,10 @@ Every player-facing routine records its **basis**: one entry per reason, `write`
 `table`, `fact` or `callee`, with the topic and the variable, table or calling routine behind
 it. `kb show` (`routines.*`, `blocks.*`) and the report print it as
 `(player-facing by read rom:RAM_ff0010 (weapons))`, and the JSON carries
-`player_facing_basis`, so a reviewer can see why a routine is listed. The `topics` list (and
-`--topic`) is unchanged: it is by fact and by write/table edge.
+`player_facing_basis`, so a reviewer can see why a routine is listed. The `topics` list is by
+fact and by write/table edge, but every topic filter (`--topic`, the topic table, the MCP
+`coverage` `topic` argument and the `kb-topic:` entity filter) also matches the topics in the
+basis, so a routine that is player-facing only by reads is found under `--topic X`.
 
 ### Bytes
 
@@ -418,7 +424,7 @@ disappeared). The first build prints `changed: first build`.
 |---|---|
 | `routines.reached`, `routines.static-only`, `routines.unreached`, `routines.without-c` | routines (`--topic`, `--player-facing` filter); `unreached` = static-only with a reason |
 | `blocks.static-only` | static-only blocks with their routine and reason (`--topic`, `--player-facing`) |
-| `blocks.needs-reason` | static-only blocks of player-facing routines without a `shown` or `waiver` reason |
+| `blocks.needs-reason` | static-only blocks of player-facing routines without a `shown` or `waiver` reason (`--basis write,table,read,callee,fact` keeps routines player-facing by one of those bases) |
 | `claims`, `claims.verified`, `claims.inferred`, `claims.contradicted`, `claims.open` | claims with status, check and evidence, contradicted first; `claims` also lists the routine statuses in scope |
 | `claims.changed` | claims whose status changed since the previous build |
 | `claims.external` | `external` claims |
@@ -442,9 +448,13 @@ keeps every one of them, adds the regions that are hidden now (each new seed get
 it a routine and the region is no longer hidden; without that, the next round would seed only
 the new regions, the old ones would turn hidden again and the loop would never settle.
 
-A seed the decompiler could not make a routine is marked `"failed": true` in the file (the
-decompiler, or you, set it) and `kb seeds` moves it to a separate `failed` list ("could not be
-made a routine"). It is never proposed again, even if a region still points there.
+A seed the decompiler could not make a routine is marked `"failed": true` in the file, and
+`kb seeds` moves it to a separate `failed` list ("could not be made a routine"). It is never
+proposed again, even if a region still points there. `kb seeds --out FILE --failed-from
+MANIFEST` does the marking for you: it reads the failed targets of the decompile manifest (the
+addresses in its `failed` or `failed_targets` list, as strings or objects with an `address` or
+`target`) and marks those seeds. When no seed is left active, no seeds file is written (the
+decompiler refuses an empty one) and the command says so.
 
 The loop: build, `kb seeds --out seeds.json`, `decompile --seeds seeds.json`, re-index, rebuild
 with the same runs, and repeat. **Stop** when a round adds no new seed, or only failed ones;
@@ -460,6 +470,10 @@ than the binary's they refuse:
 ```
 store is at schema 22; run `calli migrate` (or any write command) to upgrade
 ```
+
+`calli mcp`, `calli serve`, `collection list|status` and `history prune --dry-run` also open
+read-only. A read-only open leaves no `-wal` or `-shm` side file: a store with no pending WAL
+opens `immutable`.
 
 `calli migrate` upgrades the store (it prints the schema before and after). The staleness the
 query tools compute is cached per corpus by the snapshot, the corrections (fact edits), and
@@ -533,7 +547,7 @@ when none), and still makes no LLM call.
 `--entities` (for `calli index`, `calli stale`, `calli inspect artifacts`) accepts, from the
 latest snapshot:
 
-- `kb-topic:<topic>`: routines of that topic, by fact or by edge;
+- `kb-topic:<topic>`: routines of that topic, by fact, by edge or by reads (player-facing basis);
 - `kb-player-facing`: routines in the player-facing topics.
 
 `--entities kb-topic:weapons --entities kb-topic:pickups` selects both. Either clause fails

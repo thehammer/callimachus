@@ -1529,21 +1529,39 @@ fn callee_world() -> World {
 }
 
 #[test]
-fn a_callee_of_a_player_facing_routine_that_touches_any_topic_is_player_facing() {
+fn a_callee_touching_only_non_player_facing_topics_is_not_player_facing() {
+    // alpha (called by beta, which reads the weapons slot) and gamma (called by
+    // alpha) touch only `misc` state, and `misc` is not player-facing.
     let s = callee_world().join(&[]);
+    assert!(
+        routine(&s, 0x2000).player_facing,
+        "beta reads weapons state"
+    );
+    for addr in [0x1000, 0x3000] {
+        let r = routine(&s, addr);
+        assert!(!r.player_facing, "{}", r.name);
+        assert!(r.player_facing_basis.is_empty(), "{}", r.name);
+    }
+}
+
+#[test]
+fn a_callee_of_a_player_facing_routine_that_touches_player_facing_state_is_player_facing() {
+    let mut w = callee_world();
+    // alpha now also writes the weapons slot.
+    w.edges.push(edge("toy:0x1000", "writes", "toy:ram_ff0030"));
+    let s = w.join(&[]);
     let alpha = routine(&s, 0x1000);
     assert!(alpha.player_facing);
-    assert_eq!(
-        basis_of(alpha),
-        vec![("callee".to_string(), "toy:0x2000".to_string())],
-        "one call away: via is the caller"
+    assert!(
+        alpha
+            .player_facing_basis
+            .iter()
+            .all(|b| b.topic == "weapons"),
+        "{:?}",
+        alpha.player_facing_basis
     );
-    let gamma = routine(&s, 0x3000);
-    assert!(gamma.player_facing, "two calls away still counts");
-    assert_eq!(
-        basis_of(gamma),
-        vec![("callee".to_string(), "toy:0x1000".to_string())]
-    );
+    // gamma, two calls from beta, still touches only misc state.
+    assert!(!routine(&s, 0x3000).player_facing);
 }
 
 #[test]
@@ -1566,6 +1584,201 @@ fn a_callee_touching_no_topic_state_and_an_uncalled_toucher_are_not_player_facin
         !routine(&s, 0x6000).player_facing,
         "touches topic'd state but nobody player-facing calls it"
     );
+}
+
+// ── Topic filters find routines that only read player-facing state ───────────
+
+#[test]
+fn a_routine_that_only_reads_player_facing_state_has_the_topic_for_filtering() {
+    let s = reader_world().join(&[]);
+    let beta = routine(&s, 0x2000);
+    assert!(beta.topics.is_empty(), "a read still confers no topic tag");
+    assert!(beta.has_topic("weapons"));
+    assert!(!beta.has_topic("audio"));
+    assert!(!routine(&s, 0x1000).has_topic("weapons"));
+}
+
+#[test]
+fn a_topic_filter_on_the_expansions_includes_routines_that_only_read_the_topics_state() {
+    let s = reader_world().join(&[]);
+    let weapons = expand(
+        &s,
+        "routines.static-only",
+        &ExpandOptions {
+            topic: Some("weapons".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(weapons["total"], 1, "{weapons}");
+    assert_eq!(weapons["items"][0]["name"], "beta");
+    let audio = expand(
+        &s,
+        "routines.static-only",
+        &ExpandOptions {
+            topic: Some("audio".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(audio["total"], 0);
+}
+
+#[test]
+fn the_topic_table_and_topic_report_count_a_routine_that_only_reads_the_topics_state() {
+    let s = reader_world().join(&[]);
+    let text = report::report_text(&s, None, Some("weapons"));
+    assert!(!text.contains("topics: none"), "{text}");
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("weapons"))
+        .unwrap_or_else(|| panic!("no weapons row: {text}"));
+    let cols: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cols[1], "1", "one routine under weapons: {row}");
+    assert_eq!(*cols.last().unwrap(), "yes", "{row}");
+
+    let v = report::report_json(&s, None, Some("weapons"));
+    let rows = v["topics"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["topic"], "weapons");
+    assert_eq!(rows[0]["routines"], 1);
+    assert_eq!(rows[0]["player_facing"], true);
+}
+
+#[test]
+fn the_unfiltered_topic_table_lists_a_topic_only_a_reader_touches() {
+    let s = reader_world().join(&[]);
+    let v = report::report_json(&s, None, None);
+    let topics: Vec<&str> = v["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["topic"].as_str().unwrap())
+        .collect();
+    assert_eq!(topics, vec!["weapons"]);
+}
+
+// ── player_facing_exempt ─────────────────────────────────────────────────────
+
+/// beta reads and gamma writes the exempt timer; alpha reads a real weapons
+/// slot.
+fn exempt_world(exempt: &[&str]) -> World {
+    let mut w = World::new();
+    w.facts = vec![
+        fact(
+            "var.timer",
+            "variable",
+            Some("weapons"),
+            json!({"space": "wram", "address": "0xff0060"}),
+            &["toy:ram_ff0060"],
+        ),
+        fact(
+            "var.slot",
+            "variable",
+            Some("weapons"),
+            json!({"space": "wram", "address": "0xff0070"}),
+            &["toy:ram_ff0070"],
+        ),
+    ];
+    w.edges = vec![
+        edge("toy:0x1000", "reads", "toy:ram_ff0070"),
+        edge("toy:0x2000", "reads", "toy:ram_ff0060"),
+        edge("toy:0x3000", "writes", "toy:ram_ff0060"),
+    ];
+    w.config = config(json!({
+        "format": 1,
+        "player_facing_topics": ["weapons"],
+        "player_facing_exempt": exempt,
+    }));
+    w
+}
+
+#[test]
+fn the_config_parses_player_facing_exempt_fact_ids() {
+    let c = config(json!({"format": 1, "player_facing_exempt": ["var.timer"]}));
+    assert_eq!(c.player_facing_exempt, vec!["var.timer".to_string()]);
+    assert!(no_config().player_facing_exempt.is_empty());
+}
+
+#[test]
+fn without_an_exemption_reading_or_writing_the_variable_is_player_facing() {
+    let s = exempt_world(&[]).join(&[]);
+    assert!(routine(&s, 0x2000).player_facing);
+    assert!(routine(&s, 0x3000).player_facing);
+}
+
+#[test]
+fn an_exempt_variables_reads_and_writes_do_not_make_a_routine_player_facing() {
+    let s = exempt_world(&["var.timer"]).join(&[]);
+    for addr in [0x2000, 0x3000] {
+        let r = routine(&s, addr);
+        assert!(!r.player_facing, "{}", r.name);
+        assert!(r.player_facing_basis.is_empty(), "{}", r.name);
+    }
+    let alpha = routine(&s, 0x1000);
+    assert!(alpha.player_facing, "other weapons state still counts");
+    assert_eq!(
+        basis_of(alpha),
+        vec![("read".to_string(), "toy:ram_ff0070".to_string())]
+    );
+}
+
+#[test]
+fn the_report_says_which_variables_were_exempted_from_player_facing() {
+    let s = exempt_world(&["var.timer"]).join(&[]);
+    let text = report::report_text(&s, None, None);
+    assert!(
+        text.contains("exempted from player-facing: var.timer"),
+        "{text}"
+    );
+    let plain_text = report::report_text(&exempt_world(&[]).join(&[]), None, None);
+    assert!(
+        !plain_text.contains("exempted from player-facing"),
+        "{plain_text}"
+    );
+}
+
+// ── --basis on blocks.needs-reason ───────────────────────────────────────────
+
+/// alpha reads the weapons slot, beta writes it; neither runs past its first
+/// block, so both have never-run branches.
+fn basis_world() -> World {
+    let mut w = reader_world();
+    w.edges = vec![
+        edge("toy:0x1000", "reads", "toy:ram_ff0030"),
+        edge("toy:0x2000", "writes", "toy:ram_ff0030"),
+    ];
+    w
+}
+
+fn needs_reason_names(s: &Snapshot, basis: &[&str]) -> Vec<String> {
+    let v = expand(
+        s,
+        "blocks.needs-reason",
+        &ExpandOptions {
+            basis: basis.iter().map(|b| b.to_string()).collect(),
+            ..Default::default()
+        },
+    );
+    let mut names: Vec<String> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap().to_string())
+        .collect();
+    names.dedup();
+    names
+}
+
+#[test]
+fn the_basis_filter_keeps_only_routines_player_facing_by_that_basis() {
+    let s = basis_world().join_specs(&[run("r1").executes(&[0x1000, 0x2000], 10)]);
+    assert_eq!(needs_reason_names(&s, &[]), vec!["alpha", "beta"]);
+    assert_eq!(needs_reason_names(&s, &["read"]), vec!["alpha"]);
+    assert_eq!(needs_reason_names(&s, &["write"]), vec!["beta"]);
+    assert_eq!(
+        needs_reason_names(&s, &["read", "write"]),
+        vec!["alpha", "beta"]
+    );
+    assert!(needs_reason_names(&s, &["table"]).is_empty());
 }
 
 // ── Vector targets: interrupt or call (#98 leftovers) ────────────────────────

@@ -37,7 +37,7 @@ pub async fn run(
     }
 
     let db: Arc<dyn StorageBackend> = Arc::new(
-        SqliteBackend::open(db_path)
+        SqliteBackend::open_read_only(db_path)
             .with_context(|| format!("opening database at {}", db_path.display()))?,
     );
 

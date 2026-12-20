@@ -586,16 +586,24 @@ pub fn apply(s: &mut Snapshot, input: &ClaimsInput) {
 
 /// Each routine's role claim and status: an anchored `routine` fact, else a
 /// claims-file claim about it, else `inferred` with an LLM purpose, else `open`.
+/// A claim whose addresses all lie inside the routine, none at its entry, is
+/// anchored to the routine and its block but is not the routine's role.
 fn routine_statuses(s: &mut Snapshot, claims: &[ClaimEntry], llm: &LlmArtifacts) {
     for r in &mut s.routines {
+        let sets_role = |c: &&ClaimEntry| {
+            c.is_about(&r.entity_id)
+                && (c.addresses.is_empty()
+                    || c.addresses.contains(&r.address)
+                    || !c
+                        .addresses
+                        .iter()
+                        .any(|a| r.ranges.iter().any(|&(lo, hi)| lo <= *a && *a <= hi)))
+        };
         let role = claims
             .iter()
-            .find(|c| c.kind.as_deref() == Some("routine") && c.is_about(&r.entity_id))
-            .or_else(|| {
-                claims
-                    .iter()
-                    .find(|c| c.origin != "fact" && c.is_about(&r.entity_id))
-            });
+            .filter(sets_role)
+            .find(|c| c.kind.as_deref() == Some("routine"))
+            .or_else(|| claims.iter().filter(sets_role).find(|c| c.origin != "fact"));
         r.llm_purpose = llm.purposes.contains(&r.entity_id);
         match role {
             Some(c) => {

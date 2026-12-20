@@ -227,9 +227,7 @@ pub fn staleness_key(db: &dyn StorageBackend, corpus_id: &str, s: &Snapshot) -> 
         h.update(b"\0");
     };
     put(s.input_digest.clone());
-    for c in db.correction_list(corpus_id)? {
-        put(c.id.to_string());
-    }
+    put(db.correction_fingerprint(corpus_id)?);
     let corpus = db.corpus_require(corpus_id)?;
     let root = evidence_root(&corpus.config);
     put(format!("{:?}", corpus.config.get("address_mask")));

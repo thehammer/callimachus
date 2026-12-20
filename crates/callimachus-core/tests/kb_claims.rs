@@ -296,12 +296,15 @@ impl World {
         if let Some(hex) = about.strip_prefix("0x")
             && let Ok(a) = u64::from_str_radix(hex, 16)
         {
+            // As the build does: an address inside a routine names that routine.
             return self
                 .code
                 .functions
                 .iter()
-                .filter(|f| f.address == a)
+                .find(|f| f.address == a)
+                .or_else(|| self.code.functions.iter().find(|f| f.contains(a)))
                 .map(|f| entity(f.address))
+                .into_iter()
                 .collect();
         }
         if let Some(f) = self.code.functions.iter().find(|f| f.name == about) {
@@ -1952,6 +1955,58 @@ fn a_routine_takes_its_status_from_its_role_claim_else_an_llm_purpose_else_open(
     let bomb = s.routine_at(BOMB).unwrap();
     assert_eq!(bomb.role.as_deref(), Some("owner.bomb"));
     assert_eq!(bomb.status, Status::Inferred);
+}
+
+#[test]
+fn a_claim_about_an_address_inside_a_routine_anchors_to_it_but_is_not_its_role() {
+    let mut inside = claim_json("owner.mid", "owner", "Clamps the shot counter");
+    inside["about"] = json!(["0x00100a"]);
+    let s = World::new()
+        .claims(claims_file(vec![inside], vec![]))
+        .snapshot(&[run("r1").executes(&[WEAPON], 10)]);
+
+    let c = claim(&s, "owner.mid");
+    assert_eq!(c.anchors, vec![entity(WEAPON)], "anchored to the routine");
+    assert!(c.unresolved_about.is_empty());
+    assert!(
+        report::find_claim(&s, "0x00100a").is_some(),
+        "findable by the interior address"
+    );
+
+    let weapon = s.routine_at(WEAPON).unwrap();
+    assert_eq!(
+        weapon.role, None,
+        "an interior claim is not the routine's role"
+    );
+    assert_eq!(weapon.status, Status::Open, "the routine stays open");
+}
+
+#[test]
+fn a_claim_about_the_entry_address_is_the_routines_role_but_an_interior_one_is_not() {
+    let mut entry = claim_json("owner.entry", "owner", "Fires the weapon");
+    entry["about"] = json!(["0x001000"]);
+    let mut inside = claim_json("owner.mid", "owner", "Clamps the shot counter");
+    inside["about"] = json!(["0x00100a"]);
+    // Interior claim listed first so it would win on order alone.
+    let s = World::new()
+        .claims(claims_file(vec![inside, entry], vec![]))
+        .snapshot(&[]);
+    let weapon = s.routine_at(WEAPON).unwrap();
+    assert_eq!(weapon.role.as_deref(), Some("owner.entry"));
+    assert_eq!(weapon.status, Status::Inferred);
+}
+
+#[test]
+fn a_claim_naming_the_entry_and_an_interior_address_is_the_routines_role() {
+    let mut both = claim_json("owner.both", "owner", "Fires, then clamps");
+    both["about"] = json!(["0x001000", "0x00100a"]);
+    let s = World::new()
+        .claims(claims_file(vec![both], vec![]))
+        .snapshot(&[]);
+    assert_eq!(
+        s.routine_at(WEAPON).unwrap().role.as_deref(),
+        Some("owner.both")
+    );
 }
 
 #[test]

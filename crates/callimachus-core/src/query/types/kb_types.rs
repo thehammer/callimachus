@@ -13,6 +13,9 @@ pub struct CoverageInput {
     pub topic: Option<String>,
     #[serde(default)]
     pub player_facing: Option<bool>,
+    /// With `blocks.needs-reason`: only routines with one of these basis kinds.
+    #[serde(default)]
+    pub basis: Option<Vec<String>>,
     #[serde(default)]
     pub limit: Option<u32>,
 }

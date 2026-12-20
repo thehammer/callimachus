@@ -471,6 +471,10 @@ impl StorageBackend for SqliteBackend {
         correction_store::list(&db!(self), corpus_id)
     }
 
+    fn correction_fingerprint(&self, corpus_id: &str) -> Result<String> {
+        correction_store::fingerprint(&db!(self), corpus_id)
+    }
+
     fn correction_list_for_collection(&self, collection_id: &str) -> Result<Vec<Correction>> {
         correction_store::list_for_collection(&db!(self), collection_id)
     }

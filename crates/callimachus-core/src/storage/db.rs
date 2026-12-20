@@ -54,6 +54,20 @@ pub struct Database {
     conn: Connection,
 }
 
+/// Percent-encode a path for a SQLite `file:` URI (keeps `/` and unreserved bytes).
+fn uri_encode(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 impl Database {
     /// Open (or create) a database at the given path, running any pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
@@ -71,11 +85,7 @@ impl Database {
     /// schema is refused with a message naming `calli migrate`; the file is
     /// never upgraded as a side effect of reading it.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        use rusqlite::OpenFlags;
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn = Self::connect_read_only(path)?;
         let found = Self::schema_version_of(&conn)?;
         let latest = latest_schema_version();
         if found < latest {
@@ -90,15 +100,34 @@ impl Database {
     /// The schema version of the store at `path` (0 when it has no schema),
     /// read without changing it. `None` when there is no file.
     pub fn schema_version_at(path: &Path) -> Result<Option<u32>> {
-        use rusqlite::OpenFlags;
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn = Self::connect_read_only(path)?;
         Self::schema_version_of(&conn).map(Some)
+    }
+
+    /// A read-only connection that leaves no side files. A WAL-mode store
+    /// whose `-wal` file is absent or empty has nothing to replay, so it opens
+    /// `immutable` and SQLite creates no `-wal`/`-shm`. When a non-empty
+    /// `-wal` exists (a live writer, or an unclean exit), the connection opens
+    /// plain read-only so the unmerged pages stay visible.
+    fn connect_read_only(path: &Path) -> Result<Connection> {
+        use rusqlite::OpenFlags;
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let has_wal = std::fs::metadata(&wal)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if has_wal {
+            return Ok(Connection::open_with_flags(path, flags)?);
+        }
+        let uri = format!("file:{}?immutable=1", uri_encode(&path.to_string_lossy()));
+        Ok(Connection::open_with_flags(
+            uri,
+            flags | OpenFlags::SQLITE_OPEN_URI,
+        )?)
     }
 
     fn schema_version_of(conn: &Connection) -> Result<u32> {
@@ -271,5 +300,134 @@ mod tests {
             Database::schema_version_at(&dir.path().join("absent")).unwrap(),
             None
         );
+    }
+    // ── read-only opens leave no side files ──────────────────────────────────
+
+    /// Header bytes 18 and 19 of a SQLite file are 2 in WAL mode, 1 otherwise.
+    fn is_wal_file(path: &Path) -> bool {
+        let head = std::fs::read(path).unwrap();
+        head[18] == 2 && head[19] == 2
+    }
+
+    /// A current-schema store with one corpus row, closed cleanly, in `dir`.
+    fn closed_store(dir: &Path, wal: bool) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("current.pinakes");
+        let db = Database::open(&path).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO corpora (id, name, kind, source, created_at)
+                 VALUES ('toy', 'Toy', 'code', '/x', 't')",
+                [],
+            )
+            .unwrap();
+        if !wal {
+            db.conn()
+                .pragma_update(None, "journal_mode", "delete")
+                .unwrap();
+        }
+        drop(db);
+        assert_eq!(is_wal_file(&path), wal, "fixture is in the intended mode");
+        path
+    }
+
+    fn corpus_count(db: &Database) -> i64 {
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM corpora", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_read_only_open_of_a_wal_store_creates_no_wal_or_shm_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = closed_store(&dir.path().join("plain"), true);
+        let parent = path.parent().unwrap();
+        let files = dir_files(parent);
+        let before = fingerprint(&path);
+        assert_eq!(files, vec!["current.pinakes".to_string()]);
+
+        let db = Database::open_read_only(&path).unwrap();
+        assert_eq!(corpus_count(&db), 1, "the data is readable");
+        assert_eq!(
+            dir_files(parent),
+            files,
+            "no -wal/-shm while the handle is open"
+        );
+        drop(db);
+        assert_eq!(dir_files(parent), files, "none left behind either");
+        assert_eq!(fingerprint(&path), before, "bytes and mtime unchanged");
+    }
+
+    #[test]
+    fn a_read_only_open_of_a_rollback_journal_store_creates_no_side_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = closed_store(&dir.path().join("plain"), false);
+        let parent = path.parent().unwrap();
+        let files = dir_files(parent);
+        let before = fingerprint(&path);
+
+        let db = Database::open_read_only(&path).unwrap();
+        assert_eq!(corpus_count(&db), 1);
+        assert_eq!(dir_files(parent), files);
+        drop(db);
+        assert_eq!(dir_files(parent), files);
+        assert_eq!(fingerprint(&path), before);
+    }
+
+    #[test]
+    fn read_only_opens_leave_no_side_files_for_paths_with_spaces_and_uri_characters() {
+        for name in ["my store", "a#b", "what?", "100%", "x y#z%20?q"] {
+            for wal in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = closed_store(&dir.path().join(name), wal);
+                let parent = path.parent().unwrap();
+                let files = dir_files(parent);
+                let before = fingerprint(&path);
+
+                let db = Database::open_read_only(&path)
+                    .unwrap_or_else(|e| panic!("{name} (wal={wal}): {e}"));
+                assert_eq!(corpus_count(&db), 1, "{name} (wal={wal})");
+                drop(db);
+                assert_eq!(dir_files(parent), files, "{name} (wal={wal})");
+                assert_eq!(fingerprint(&path), before, "{name} (wal={wal})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_only_open_sees_commits_still_sitting_in_a_live_writers_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.pinakes");
+        let writer = Database::open(&path).unwrap();
+        writer
+            .conn()
+            .execute(
+                "INSERT INTO corpora (id, name, kind, source, created_at)
+                 VALUES ('toy', 'Toy', 'code', '/x', 't')",
+                [],
+            )
+            .unwrap();
+
+        let reader = Database::open_read_only(&path).unwrap();
+        assert_eq!(corpus_count(&reader), 1, "the unmerged commit is visible");
+        assert!(
+            reader.conn().execute("DELETE FROM corpora", []).is_err(),
+            "still read-only"
+        );
+        drop(reader);
+        assert_eq!(corpus_count(&writer), 1, "the writer is unharmed");
+    }
+
+    #[test]
+    fn schema_version_at_leaves_no_side_files_on_a_wal_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = closed_store(&dir.path().join("my store"), true);
+        let parent = path.parent().unwrap();
+        let files = dir_files(parent);
+        assert_eq!(
+            Database::schema_version_at(&path).unwrap(),
+            Some(latest_schema_version())
+        );
+        assert_eq!(dir_files(parent), files);
     }
 }

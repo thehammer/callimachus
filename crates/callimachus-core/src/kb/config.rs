@@ -22,6 +22,9 @@ pub struct NamedState {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct KbConfig {
     pub player_facing_topics: Vec<String>,
+    /// Variable fact ids whose reads and writes never make a routine
+    /// player-facing (widely shared state, such as a global timer).
+    pub player_facing_exempt: Vec<String>,
     pub states: Vec<NamedState>,
     /// Fact address spaces that lie in the program image (default `["rom"]`).
     pub program_spaces: Vec<String>,
@@ -101,6 +104,7 @@ impl KbConfig {
             }
         };
         let player_facing_topics = strings("player_facing_topics")?;
+        let player_facing_exempt = strings("player_facing_exempt")?;
         let claims = strings("claims")?;
         let reasons = match obj.get("reasons") {
             None | Some(Value::Null) => None,
@@ -165,6 +169,7 @@ impl KbConfig {
         }
         Ok(KbConfig {
             player_facing_topics,
+            player_facing_exempt,
             states,
             program_spaces,
             claims,

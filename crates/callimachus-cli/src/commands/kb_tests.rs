@@ -313,7 +313,7 @@ fn seeds_for_hidden_code_inside_a_routine_say_there_is_nothing_to_seed() {
     build_cmd(&f.db, CORP, &f.config()).unwrap();
 
     let out = f.scratch.path().join("seeds.json");
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("no hidden code"), "{msg}");
     assert!(!out.exists(), "no file is written");
     let report = report_cmd(&f.db, CORP, false, None).unwrap();
@@ -599,7 +599,7 @@ fn seeds_writes_a_code_seeds_file_for_hidden_code() {
     build_cmd(&f.db, CORP, &f.config()).unwrap();
 
     let out = f.scratch.path().join("seeds.json");
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("seeds.json"), "{msg}");
 
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -622,7 +622,7 @@ fn seeds_writes_nothing_when_there_is_no_hidden_code() {
     build_cmd(&f.db, CORP, &f.config()).unwrap();
 
     let out = f.scratch.path().join("seeds.json");
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("no hidden code"), "{msg}");
     assert!(!out.exists(), "no file is written");
 }
@@ -649,7 +649,7 @@ fn seeds_accumulate_across_rounds_so_the_loop_converges() {
     runs_add(&f.db, CORP, &[f.run(&hidden_code_at("ra", 0x1800))]).unwrap();
     build_cmd(&f.db, CORP, &f.config()).unwrap();
     let out = f.scratch.path().join("seeds.json");
-    seeds_cmd(&f.db, CORP, &out).unwrap();
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
     let v = read_seeds(&out);
     assert_eq!(v["round"], 1, "{v}");
     assert_eq!(seed(&v, "seeds", "0x001800").unwrap()["first_round"], 1);
@@ -659,7 +659,7 @@ fn seeds_accumulate_across_rounds_so_the_loop_converges() {
     runs_remove(&f.db, CORP, "ra").unwrap();
     runs_add(&f.db, CORP, &[f.run(&hidden_code_at("rb", 0x1900))]).unwrap();
     build_cmd(&f.db, CORP, &f.config()).unwrap();
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(!msg.contains("converged"), "{msg}");
 
     let v = read_seeds(&out);
@@ -683,10 +683,10 @@ fn seeds_with_nothing_new_say_the_loop_has_converged_and_keep_the_round() {
     runs_add(&f.db, CORP, &[f.run(&hidden_code())]).unwrap();
     build_cmd(&f.db, CORP, &f.config()).unwrap();
     let out = f.scratch.path().join("seeds.json");
-    seeds_cmd(&f.db, CORP, &out).unwrap();
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
     let before = read_seeds(&out);
 
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(
         msg.contains("no new seeds") && msg.contains("converged"),
         "{msg}"
@@ -697,35 +697,117 @@ fn seeds_with_nothing_new_say_the_loop_has_converged_and_keep_the_round() {
 }
 
 #[test]
-fn a_seed_marked_failed_moves_to_the_failed_list_and_is_not_proposed_again() {
+fn when_every_seed_failed_no_seeds_file_is_written_and_the_old_one_is_kept() {
     let f = Fixture::new();
     runs_add(&f.db, CORP, &[f.run(&hidden_code())]).unwrap();
     build_cmd(&f.db, CORP, &f.config()).unwrap();
     let out = f.scratch.path().join("seeds.json");
-    seeds_cmd(&f.db, CORP, &out).unwrap();
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
 
     // The decompiler could not make a routine at 0x1800.
     let mut v = read_seeds(&out);
     v["seeds"][0]["failed"] = json!(true);
     std::fs::write(&out, v.to_string()).unwrap();
+    let before = std::fs::read(&out).unwrap();
 
     // The region still points at 0x1800.
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("could not be made a routine"), "{msg}");
+    assert!(msg.contains("no seeds file written"), "{msg}");
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        before,
+        "the decompiler refuses an empty seeds file, so the file is left alone"
+    );
+}
+
+/// Two hidden regions (0x1800, 0x1900) and a seeds file proposing both.
+fn two_seeds() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    runs_add(
+        &f.db,
+        CORP,
+        &[
+            f.run(&hidden_code_at("ra", 0x1800)),
+            f.run(&hidden_code_at("rb", 0x1900)),
+        ],
+    )
+    .unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let out = f.scratch.path().join("seeds.json");
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    assert_eq!(read_seeds(&out)["seeds"].as_array().unwrap().len(), 2);
+    (f, out)
+}
+
+fn manifest(f: &Fixture, body: Value) -> PathBuf {
+    let p = f.scratch.path().join("decompile-manifest.json");
+    std::fs::write(&p, body.to_string()).unwrap();
+    p
+}
+
+#[test]
+fn failed_from_moves_the_targets_a_decompile_manifest_lists_to_the_failed_list() {
+    let forms = [
+        json!({"failed": ["0x001800"]}),
+        json!({"failed": [{"address": "0x001800", "reason": "no code"}]}),
+        json!({"failed": [{"target": "0x1800"}]}),
+        json!({"failed_targets": ["0x001800"]}),
+    ];
+    for body in forms {
+        let (f, out) = two_seeds();
+        let m = manifest(&f, body.clone());
+        let msg = seeds_cmd(&f.db, CORP, &out, Some(&m)).unwrap();
+        assert!(msg.contains("could not be made a routine"), "{body}: {msg}");
+
+        let v = read_seeds(&out);
+        let failed = seed(&v, "failed", "0x001800")
+            .unwrap_or_else(|| panic!("{body}: 0x001800 not in failed: {v}"));
+        assert_eq!(failed["failed"], true, "{body}: {v}");
+        assert!(seed(&v, "seeds", "0x001800").is_none(), "{body}: {v}");
+        assert!(seed(&v, "seeds", "0x001900").is_some(), "{body}: {v}");
+    }
+}
+
+#[test]
+fn failed_from_is_not_proposed_again_on_the_next_round() {
+    let (f, out) = two_seeds();
+    let m = manifest(&f, json!({"failed": ["0x001800"]}));
+    seeds_cmd(&f.db, CORP, &out, Some(&m)).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("no new seeds"), "{msg}");
     let v = read_seeds(&out);
     assert!(seed(&v, "failed", "0x001800").is_some(), "{v}");
-    assert!(
-        v["seeds"].as_array().is_none_or(|a| a.is_empty()),
-        "a failed seed is not listed as a seed: {v}"
-    );
+    assert!(seed(&v, "seeds", "0x001800").is_none(), "{v}");
+}
+
+#[test]
+fn failed_from_with_every_seed_failed_writes_nothing_and_says_so() {
+    let (f, out) = two_seeds();
+    let before = std::fs::read(&out).unwrap();
+    let m = manifest(&f, json!({"failed": ["0x001800", {"address": "0x001900"}]}));
+    let msg = seeds_cmd(&f.db, CORP, &out, Some(&m)).unwrap();
+    assert!(msg.contains("could not be made a routine"), "{msg}");
+    assert!(msg.contains("no seeds file written"), "{msg}");
+    assert_eq!(std::fs::read(&out).unwrap(), before);
+}
+
+#[test]
+fn failed_from_an_unreadable_or_listless_manifest_is_an_error_and_changes_nothing() {
+    let (f, out) = two_seeds();
+    let before = std::fs::read(&out).unwrap();
+    let missing = f.scratch.path().join("nope.json");
+    assert!(seeds_cmd(&f.db, CORP, &out, Some(&missing)).is_err());
+    let listless = manifest(&f, json!({"ok": true}));
+    assert!(seeds_cmd(&f.db, CORP, &out, Some(&listless)).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), before);
 }
 
 #[test]
 fn seeds_need_a_build() {
     let f = Fixture::new();
     let out = f.scratch.path().join("seeds.json");
-    assert!(seeds_cmd(&f.db, CORP, &out).is_err());
+    assert!(seeds_cmd(&f.db, CORP, &out, None).is_err());
     assert!(!out.exists());
 }
 

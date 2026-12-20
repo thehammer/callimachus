@@ -55,12 +55,24 @@ pub async fn run(
     // location URI against the manifest's file-level paths.
     let manifest = opts.change_manifest.as_ref();
 
+    // A bundle is a complete snapshot of the program: every function it lists
+    // is in it, and a function it no longer lists is gone. Chunks are taken
+    // from the whole bundle, before the dirty filter, so a change-manifest
+    // reindex still knows every function the bundle lists and removes what it
+    // no longer produces. Resumed passes see only part of the source, so they
+    // leave the store alone.
+    let sweep = corpus.kind == "binary-export" && !opts.dry_run && opts.from_chunk.is_none();
+    let mut produced: std::collections::HashSet<(String, String)> = Default::default();
+
     let mut all_chunks = Vec::new();
     for source in &sources {
         let chunks = adapter.chunk(source).await?;
         for (chunk_id, message) in adapter.take_chunk_warnings() {
             stats.failed += 1;
             stats.errors.push(ChunkError { chunk_id, message });
+        }
+        if sweep {
+            produced.extend(chunks.iter().map(|c| (c.id.clone(), c.location.uri())));
         }
         // Per-chunk dirty filter. When `all_dirty` is true (first run, --full,
         // or no History pass) every chunk passes through.
@@ -82,24 +94,6 @@ pub async fn run(
         // Attach the source path for downstream processing.
         all_chunks.push((source.path.clone(), source_hash, chunks));
     }
-
-    // A bundle is a complete snapshot of the program: every function it lists
-    // is in it, and a function it no longer lists is gone. After a full chunk
-    // pass over one, whatever the corpus holds that the bundle no longer
-    // produces is stale. Incremental and resumed passes see only part of the
-    // source, so they leave the store alone.
-    let sweep = corpus.kind == "binary-export"
-        && !opts.dry_run
-        && opts.from_chunk.is_none()
-        && manifest.is_none_or(|m| m.all_dirty);
-    let produced: std::collections::HashSet<(String, String)> = if sweep {
-        all_chunks
-            .iter()
-            .flat_map(|(_, _, cs)| cs.iter().map(|c| (c.id.clone(), c.location.uri())))
-            .collect()
-    } else {
-        Default::default()
-    };
 
     let total: u64 = all_chunks.iter().map(|(_, _, cs)| cs.len() as u64).sum();
     let mut resume_seen = opts.from_chunk.is_none(); // If no resume point, start immediately.

@@ -124,6 +124,7 @@ impl QueryService {
                 let opts = ExpandOptions {
                     topic: input.topic.clone(),
                     player_facing: input.player_facing.unwrap_or(false),
+                    basis: input.basis.clone().unwrap_or_default(),
                     limit: input.limit.map(|n| n as usize),
                 };
                 match report::expand_with(s, loaded.previous.as_ref(), key, &opts) {

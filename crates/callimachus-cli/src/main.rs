@@ -608,7 +608,14 @@ async fn main() -> Result<()> {
         }
 
         Command::Collection { sub } => {
-            let db = open_db(&db_path)?;
+            let db = if matches!(
+                sub,
+                CollectionCommand::List | CollectionCommand::Status { .. }
+            ) {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::collection::run(translate_collection_sub(sub), db.as_ref())
         }
 
@@ -862,7 +869,11 @@ async fn main() -> Result<()> {
         },
 
         Command::History { sub } => {
-            let db = open_db(&db_path)?;
+            let db = if sub.is_read_only() {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::history::run(sub, db, &global_config).await
         }
     }

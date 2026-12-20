@@ -755,6 +755,10 @@ impl StorageBackend for BackfillStorageWrapper {
         self.inner.correction_list(corpus_id)
     }
 
+    fn correction_fingerprint(&self, corpus_id: &str) -> Result<String> {
+        self.inner.correction_fingerprint(corpus_id)
+    }
+
     fn correction_list_for_collection(&self, collection_id: &str) -> Result<Vec<Correction>> {
         self.inner.correction_list_for_collection(collection_id)
     }

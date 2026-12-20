@@ -113,7 +113,7 @@ pub struct PfBasis {
     /// `write`, `read`, `table` (a static edge to player-facing state),
     /// `fact` (the routine itself is anchored to a player-facing topic) or
     /// `callee` (called, within the propagation depth, by a player-facing
-    /// routine and touching state that has a topic).
+    /// routine and touching state of a player-facing topic).
     pub kind: String,
     pub topic: String,
     /// The variable, table or calling routine behind it, as an entity id.
@@ -178,8 +178,11 @@ pub struct Routine {
 }
 
 impl Routine {
+    /// True when the routine is anchored to `topic` or is player-facing by
+    /// reads, writes, tables or calls of state of that topic.
     pub fn has_topic(&self, topic: &str) -> bool {
         self.topics.iter().any(|t| t.topic == topic)
+            || self.player_facing_basis.iter().any(|b| b.topic == topic)
     }
 }
 
@@ -343,6 +346,9 @@ pub struct Snapshot {
     /// Named states, in config order.
     pub states: Vec<String>,
     pub player_facing_topics: Vec<String>,
+    /// Variable fact ids exempted from the player-facing rule by the config.
+    #[serde(default)]
+    pub player_facing_exempt: Vec<String>,
     /// Masked addresses of the `variable` facts as of the build, by fact id,
     /// so inline conditions resolve against the build, not live facts.
     #[serde(default)]

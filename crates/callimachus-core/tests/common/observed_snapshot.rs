@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 
 use callimachus_core::kb::snapshot::{
-    Block, Bytes, DispatchObservation, EnteredFrom, Routine, RunSummary, Snapshot, Status, TopicTag,
+    Block, Bytes, DispatchObservation, EnteredFrom, PfBasis, Routine, RunSummary, Snapshot, Status,
+    TopicTag,
 };
 use callimachus_core::storage::StorageBackend;
 
@@ -27,6 +28,8 @@ pub struct R {
     pub entered_from: Vec<u64>,
     pub reached: Option<bool>,
     pub player_facing: bool,
+    /// `(kind, topic, via)` of the routine's player-facing basis.
+    pub pf_basis: Vec<(String, String, String)>,
 }
 
 impl R {
@@ -42,6 +45,7 @@ impl R {
             entered_from: vec![],
             reached: None,
             player_facing: false,
+            pf_basis: vec![],
         }
     }
 
@@ -88,6 +92,13 @@ impl R {
 
     pub fn player_facing(mut self) -> Self {
         self.player_facing = true;
+        self
+    }
+
+    /// Player-facing by `kind` (read, write, ...) of state of `topic`, via `via`.
+    pub fn player_facing_by(mut self, kind: &str, topic: &str, via: &str) -> Self {
+        self.player_facing = true;
+        self.pf_basis.push((kind.into(), topic.into(), via.into()));
         self
     }
 
@@ -140,6 +151,7 @@ impl Snap {
                 blocks_in_bundle: true,
                 states: states.iter().map(|s| s.to_string()).collect(),
                 player_facing_topics: vec![],
+                player_facing_exempt: vec![],
                 variables: BTreeMap::new(),
                 address_mask: None,
                 runs: vec![resolved_run("r1")],
@@ -215,7 +227,15 @@ impl Snap {
                 })
                 .collect(),
             player_facing: r.player_facing,
-            player_facing_basis: vec![],
+            player_facing_basis: r
+                .pf_basis
+                .iter()
+                .map(|(k, t, v)| PfBasis {
+                    kind: k.clone(),
+                    topic: t.clone(),
+                    via: v.clone(),
+                })
+                .collect(),
             states: r.states.clone(),
             first: None,
             entered_from: r

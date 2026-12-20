@@ -406,6 +406,7 @@ pub fn join(input: &JoinInput) -> Snapshot {
         blocks_in_bundle: code.blocks.is_some(),
         states: config.states.iter().map(|s| s.name.clone()).collect(),
         player_facing_topics: config.player_facing_topics.clone(),
+        player_facing_exempt: config.player_facing_exempt.clone(),
         variables: variables.clone(),
         address_mask: input.address_mask,
         runs: summaries,
@@ -1307,17 +1308,25 @@ pub const PF_CALLEE_DEPTH: usize = 2;
 /// variable or table whose fact has a player-facing topic, or is itself
 /// anchored to such a topic. Callees of those routines, up to
 /// [`PF_CALLEE_DEPTH`] `calls` hops away, are player-facing too when they
-/// touch state of any topic (read, write or table), because the helper that
-/// a player-facing routine calls to work on state belongs to the same feature.
+/// touch state of a player-facing topic (read, write or table), because the
+/// helper that a player-facing routine calls to work on state belongs to the
+/// same feature. State of a variable listed in `player_facing_exempt` counts
+/// for nothing.
 fn player_facing_basis(
     input: &JoinInput,
     topics_of_entity: &TopicMap,
 ) -> BTreeMap<String, Vec<PfBasis>> {
     let pf = &input.config.player_facing_topics;
     let mut basis: BTreeMap<String, BTreeSet<PfBasis>> = BTreeMap::new();
-    // Routine → a topic of state it touches, whatever the topic.
+    // Routine → a player-facing topic of state it touches.
     let mut touches: BTreeMap<&str, &str> = BTreeMap::new();
     let mut calls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let exempt: BTreeSet<&str> = input
+        .facts
+        .iter()
+        .filter(|f| input.config.player_facing_exempt.contains(&f.fact.id))
+        .flat_map(|f| f.anchors.iter().map(String::as_str))
+        .collect();
     for (entity, ts) in topics_of_entity {
         for t in ts.iter().filter(|t| pf.iter().any(|p| p == *t)) {
             basis
@@ -1344,18 +1353,19 @@ fn player_facing_basis(
             "uses_table" => "table",
             _ => continue,
         };
+        if exempt.contains(e.to.as_str()) {
+            continue;
+        }
         let Some(ts) = topics_of_entity.get(e.to.as_str()) else {
             continue;
         };
-        for t in ts {
+        for t in ts.iter().filter(|t| pf.iter().any(|p| p == *t)) {
             touches.entry(e.from.as_str()).or_insert(t);
-            if pf.iter().any(|p| p == t) {
-                basis.entry(e.from.clone()).or_default().insert(PfBasis {
-                    kind: kind.to_string(),
-                    topic: t.to_string(),
-                    via: e.to.clone(),
-                });
-            }
+            basis.entry(e.from.clone()).or_default().insert(PfBasis {
+                kind: kind.to_string(),
+                topic: t.to_string(),
+                via: e.to.clone(),
+            });
         }
     }
     let direct: Vec<String> = basis.keys().cloned().collect();
