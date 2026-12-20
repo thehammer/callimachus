@@ -1,7 +1,9 @@
 //! The coverage report (text and JSON), expansions, the build diff line and
 //! the code-seeds file. Pure functions of snapshots.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::corrections::address::parse_address;
 
 use serde_json::{Value, json};
 
@@ -111,6 +113,9 @@ fn signed_tenths(t: i128) -> String {
 pub struct ExpandOptions {
     pub topic: Option<String>,
     pub player_facing: bool,
+    /// `blocks.needs-reason` only: keep routines with one of these basis
+    /// kinds (`write`, `table`, `read`, `fact`); empty keeps all.
+    pub basis: Vec<String>,
     pub limit: Option<usize>,
 }
 
@@ -333,6 +338,15 @@ fn player_facing_split<'a>(s: &'a Snapshot, topic: Option<&'a str>) -> Vec<PfRou
         .collect()
 }
 
+/// The basis of a routine's player-facing status, for a line of text.
+fn basis_text(r: &Routine) -> String {
+    r.player_facing_basis
+        .iter()
+        .map(|b| b.text())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Truncated runs that could have reached any of the blocks.
 fn truncated_of(blocks: &[&Block]) -> Vec<String> {
     let set: BTreeSet<&str> = blocks
@@ -427,7 +441,12 @@ fn shown_topics(s: &Snapshot, topic: Option<&str>) -> Vec<String> {
     let set: BTreeSet<&str> = s
         .routines
         .iter()
-        .flat_map(|r| r.topics.iter().map(|t| t.topic.as_str()))
+        .flat_map(|r| {
+            r.topics
+                .iter()
+                .map(|t| t.topic.as_str())
+                .chain(r.player_facing_basis.iter().map(|b| b.topic.as_str()))
+        })
         .filter(|t| topic.is_none_or(|x| x == *t))
         .collect();
     set.into_iter().map(str::to_string).collect()
@@ -686,12 +705,16 @@ fn external_claims<'a>(s: &'a Snapshot, topic: Option<&'a str>) -> Vec<&'a Claim
 }
 
 /// Review kinds in report order, with their labels.
-const REVIEW_KINDS: [(&str, &str); 10] = [
+const REVIEW_KINDS: [(&str, &str); 11] = [
     (
         "confirmed-no-observation",
         "confirmed without a resolving observation",
     ),
     ("table-count-below", "table counts below the claim"),
+    (
+        "table-count-last-index",
+        "table counts reached only at the last index",
+    ),
     (
         "table-count-above",
         "table counts above the claim (reader edges only)",
@@ -790,6 +813,12 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
         }
         out.push('\n');
     }
+    if !s.player_facing_exempt.is_empty() {
+        out.push_str(&format!(
+            "exempted from player-facing: {}\n\n",
+            s.player_facing_exempt.join(", ")
+        ));
+    }
 
     // 1. Contradicted claims, each with its contradicting observations.
     let contradicted: Vec<&ClaimEntry> = claims_in(s, topic)
@@ -849,10 +878,11 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
     ));
     for p in needs.iter().take(SECTION_LINES) {
         out.push_str(&format!(
-            "  {} {} [{}]: {}{}\n",
+            "  {} {} [{}] (player-facing by {}): {}{}\n",
             fmt_addr(p.routine.address),
             p.routine.name,
             topic_tags(p.routine),
+            basis_text(p.routine),
             ranges_text(&p.needs),
             truncated_text(&truncated_of(&p.needs))
         ));
@@ -873,10 +903,11 @@ pub fn report_text(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
             .map(|(r, bs)| format!("{} {}", ranges_text(&bs), reason_text(r)))
             .collect();
         out.push_str(&format!(
-            "  {} {} [{}]: {}\n",
+            "  {} {} [{}] (player-facing by {}): {}\n",
             fmt_addr(p.routine.address),
             p.routine.name,
             topic_tags(p.routine),
+            basis_text(p.routine),
             groups.join(", ")
         ));
     }
@@ -1142,6 +1173,7 @@ pub fn report_json(s: &Snapshot, prev: Option<&Snapshot>, topic: Option<&str>) -
             "poked": expandable(c.poked, "runs.poked"),
         },
         "topics": topic_rows,
+        "player_facing_exempt": s.player_facing_exempt,
         "contradicted_claims": contradicted,
         "external_mechanics": external,
         "player_facing_static_only": {
@@ -1259,6 +1291,7 @@ fn routine_json(s: &Snapshot, r: &Routine) -> Value {
         "reached": r.reached,
         "topics": r.topics,
         "player_facing": r.player_facing,
+        "player_facing_basis": r.player_facing_basis,
         "blocks": r.blocks.len(),
         "blocks_reached": reached,
         "first": r.first.as_ref().map(first_json),
@@ -1319,6 +1352,13 @@ pub fn expand_with(
             .collect(),
         "blocks.needs-reason" => player_facing_split(s, topic)
             .into_iter()
+            .filter(|p| {
+                opts.basis.is_empty()
+                    || p.routine
+                        .player_facing_basis
+                        .iter()
+                        .any(|b| opts.basis.contains(&b.kind))
+            })
             .flat_map(|p| {
                 p.needs.into_iter().map(move |b| {
                     json!({
@@ -1328,6 +1368,7 @@ pub fn expand_with(
                         "end": fmt_addr(b.end),
                         "topics": p.routine.topics,
                         "player_facing": true,
+                        "player_facing_basis": p.routine.player_facing_basis,
                         "truncated_runs": b.truncated_runs,
                         "reason": b.reason,
                     })
@@ -1405,6 +1446,7 @@ pub fn expand_with(
                                 "end": fmt_addr(b.end),
                                 "topics": r.topics,
                                 "player_facing": r.player_facing,
+                                "player_facing_basis": r.player_facing_basis,
                                 "truncated_runs": b.truncated_runs,
                                 "reason": b.reason,
                             })
@@ -1789,6 +1831,126 @@ pub fn seeds(snap: &Snapshot) -> Option<Value> {
     Some(json!({"format": 1, "kind": "code-seeds", "seeds": seeds}))
 }
 
+/// The result of merging this build's hidden code into the seeds file of the
+/// earlier rounds.
+#[derive(Debug, Clone)]
+pub struct SeedsMerge {
+    /// The file to write: every seed so far plus the new ones, each with the
+    /// round it first appeared in, and the failed ones listed apart.
+    pub file: Value,
+    /// Seeds first proposed by this call.
+    pub new: usize,
+    /// Seeds to decompile (`seeds` in the file).
+    pub active: usize,
+    /// Seeds the decompiler could not make a routine (`failed` in the file).
+    pub failed: usize,
+}
+
+/// Merge the snapshot's hidden regions into the seeds file of the earlier
+/// rounds (`prior`, the parsed file), so that decompiling with the result
+/// converges: a seed stays in the file after the decompiler has made it a
+/// routine and the region is no longer hidden.
+///
+/// Prior entries marked `"failed": true` (by the decompiler, which could not
+/// make a routine there) move to the `failed` list and are never proposed
+/// again, including when a region still points at the same address. A seed
+/// entry carries `first_round`; the file carries the current `round`. The round
+/// advances only when this call adds a seed.
+///
+/// `newly_failed` holds addresses (as `fmt_addr` keys) the decompiler reported
+/// it could not make a routine; any seed there moves to the failed list.
+/// When no seed is left active the caller must write nothing (the decompiler
+/// refuses an empty seeds file): `SeedsMerge::active` is 0.
+///
+/// `None` when there is nothing to write: no prior file and no hidden code.
+pub fn merge_seeds(
+    snap: &Snapshot,
+    prior: Option<&Value>,
+    newly_failed: &BTreeSet<String>,
+) -> Option<SeedsMerge> {
+    let entry = |v: &Value| -> Option<(String, Value)> {
+        let addr = v.get("address")?.as_str()?;
+        let key = fmt_addr(parse_address(addr)?);
+        Some((key, v.clone()))
+    };
+    let list = |key: &str| -> Vec<(String, Value)> {
+        prior
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(entry).collect())
+            .unwrap_or_default()
+    };
+    let prior_round = prior
+        .and_then(|p| p.get("round"))
+        .and_then(Value::as_u64)
+        .unwrap_or(if prior.is_some() { 1 } else { 0 });
+    let round = prior_round + 1;
+    let mut active: BTreeMap<String, Value> = BTreeMap::new();
+    let mut failed: BTreeMap<String, Value> = BTreeMap::new();
+    let listed = list("seeds")
+        .into_iter()
+        .map(|e| (false, e))
+        .chain(list("failed").into_iter().map(|e| (true, e)));
+    for (in_failed, (key, mut v)) in listed {
+        if v.get("first_round").is_none() {
+            v["first_round"] = json!(prior_round.max(1));
+        }
+        if in_failed || v.get("failed").and_then(Value::as_bool) == Some(true) {
+            failed.insert(key, v);
+        } else {
+            active.insert(key, v);
+        }
+    }
+    for key in newly_failed {
+        if let Some(v) = active.remove(key) {
+            failed.insert(key.clone(), v);
+        }
+    }
+    let mut new = 0;
+    for h in snap.hidden.iter().filter(|h| h.inside.is_none()) {
+        let key = fmt_addr(h.entry);
+        if active.contains_key(&key) || failed.contains_key(&key) {
+            continue;
+        }
+        let mut reason = format!("executed in run {} frame {}", h.first.run, h.first.frame);
+        if let Some(e) = h.entered_from.first() {
+            reason.push_str(&format!(", entered from {}", fmt_addr(e.from)));
+        }
+        active.insert(
+            key.clone(),
+            json!({"address": key, "reason": reason, "first_round": round}),
+        );
+        new += 1;
+    }
+    if prior.is_none() && active.is_empty() {
+        return None;
+    }
+    let mut file = json!({
+        "format": 1,
+        "kind": "code-seeds",
+        "round": if new > 0 { round } else { prior_round.max(1) },
+        "seeds": active.values().collect::<Vec<_>>(),
+    });
+    if !failed.is_empty() {
+        file["failed"] = json!(
+            failed
+                .values()
+                .map(|v| {
+                    let mut v = v.clone();
+                    v["failed"] = json!(true);
+                    v
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    Some(SeedsMerge {
+        file,
+        new,
+        active: active.len(),
+        failed: failed.len(),
+    })
+}
+
 /// The coverage section of one routine (for the `entity` tool).
 pub fn routine_coverage(snap: &Snapshot, r: &Routine) -> Value {
     json!({
@@ -1810,6 +1972,7 @@ pub fn routine_coverage(snap: &Snapshot, r: &Routine) -> Value {
         "entered_by_interrupt": r.entered_by_interrupt,
         "topics": r.topics,
         "player_facing": r.player_facing,
+        "player_facing_basis": r.player_facing_basis,
         "runs": r.runs,
         "poked_runs": r.poked_runs,
         "build": snap.build_id(),

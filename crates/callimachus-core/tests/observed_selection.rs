@@ -87,6 +87,30 @@ fn kb_topic_selects_the_routines_of_the_topic_by_fact_or_by_edge() {
 }
 
 #[test]
+fn kb_topic_also_selects_routines_that_only_read_player_facing_state_of_the_topic() {
+    let db = propagation_world();
+    Snap::new(GAME, &[])
+        .player_facing_topics(&["weapons"])
+        .routine(
+            R::new(F1, 0x1000)
+                .blocks(&[(0x1000, 0x1009, true)])
+                .topics(&[("weapons", "fact")])
+                .player_facing_by("fact", "weapons", "game:fun_00001000"),
+        )
+        // F2 only reads a weapons variable: no topic tag, player-facing by read.
+        .routine(
+            R::new(F2, 0x2000)
+                .blocks(&[(0x2000, 0x2009, true)])
+                .player_facing_by("read", "weapons", "game:ram_ff0030"),
+        )
+        // F3 reads nothing player-facing.
+        .routine(R::new(F3, 0x3000).blocks(&[(0x3000, 0x3009, true)]))
+        .store(db.as_ref());
+    assert_eq!(selected(&db, &["kb-topic:weapons"]), strs(&[F1, F2]));
+    assert_eq!(selected(&db, &["kb-topic:audio"]), Vec::<String>::new());
+}
+
+#[test]
 fn a_topic_nothing_has_selects_nothing_and_is_not_an_error() {
     let db = world_with_topics();
     assert_eq!(selected(&db, &["kb-topic:lives"]), Vec::<String>::new());

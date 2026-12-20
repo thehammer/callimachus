@@ -20,6 +20,8 @@ pub struct QueryService {
     db: Arc<dyn StorageBackend>,
     /// Latest knowledge-base snapshots per corpus, keyed by input digest.
     pub(crate) kb_cache: super::kb_service::KbCache,
+    /// Staleness of the latest snapshot per corpus, keyed by what it depends on.
+    pub(crate) kb_stale_cache: super::kb_service::KbStaleCache,
     corrections: Option<CorrectionsEngine>,
     /// Optional embedding provider for semantic/hybrid search.
     /// When `None`, semantic and hybrid modes fall back to keyword search.
@@ -33,6 +35,7 @@ impl QueryService {
         Self {
             db,
             kb_cache: Default::default(),
+            kb_stale_cache: Default::default(),
             corrections: None,
             embedder: None,
             adapters: None,
@@ -45,6 +48,7 @@ impl QueryService {
         Self {
             db,
             kb_cache: Default::default(),
+            kb_stale_cache: Default::default(),
             corrections: Some(corrections),
             embedder: None,
             adapters: None,

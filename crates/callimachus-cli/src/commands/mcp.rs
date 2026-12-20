@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub async fn run(db_path: &Path) -> Result<()> {
-    let db: Arc<dyn StorageBackend> = Arc::new(SqliteBackend::open(db_path)?);
+    let db: Arc<dyn StorageBackend> = Arc::new(SqliteBackend::open_read_only_live(db_path)?);
 
     // Load corrections for all corpora at startup so the query service can apply
     // merge/rename/alias overlays transparently to MCP tool results.

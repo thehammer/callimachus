@@ -15,7 +15,8 @@ use kb_runs::RunSpec;
 use serde_json::{Value, json};
 
 use crate::commands::kb::{
-    build_cmd, build_cmd_with, report_cmd, runs_add, runs_list, runs_remove, seeds_cmd, show_cmd,
+    about_cmd, build_cmd, build_cmd_with, report_cmd, runs_add, runs_list, runs_remove, seeds_cmd,
+    show_cmd,
 };
 
 const CORP: &str = "toy";
@@ -312,11 +313,84 @@ fn seeds_for_hidden_code_inside_a_routine_say_there_is_nothing_to_seed() {
     build_cmd(&f.db, CORP, &f.config()).unwrap();
 
     let out = f.scratch.path().join("seeds.json");
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("no hidden code"), "{msg}");
     assert!(!out.exists(), "no file is written");
     let report = report_cmd(&f.db, CORP, false, None).unwrap();
     assert!(report.contains("hidden inside routines 1"), "{report}");
+}
+
+// ── about ────────────────────────────────────────────────────────────────────
+
+/// The one-routine bundle plus a one-byte function at 0x2000 that has no block.
+fn about_fixture() -> Fixture {
+    let f = Fixture::new();
+    let p = f._bundle.path().join("functions.jsonl");
+    let mut text = std::fs::read_to_string(&p).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({"address":"0x002000","name":"tiny","size":1,"c":null,"asm":null,
+               "decompile_ok":true,"discovered_by":["analysis"]})
+    ));
+    std::fs::write(&p, text).unwrap();
+    runs_add(&f.db, CORP, &[f.run(&reaches_first_two())]).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    f
+}
+
+fn about_json(f: &Fixture, addr: &str) -> Value {
+    let out = about_cmd(&f.db, CORP, addr, true).unwrap_or_else(|e| panic!("{addr}: {e:#}"));
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
+#[test]
+fn about_an_address_inside_a_routine_names_the_routine_and_the_block_holding_it() {
+    let f = about_fixture();
+    // 0x1004 is inside weapon's first block, not its entry.
+    let v = about_json(&f, "0x001004");
+    assert_eq!(v["routine"]["name"], "weapon", "{v}");
+    assert_eq!(v["routine"]["address"], "0x001000", "{v}");
+    assert_eq!(v["block"]["start"], "0x001000", "{v}");
+    assert_eq!(v["block"]["end"], "0x001009", "{v}");
+    assert_eq!(v["block"]["status"], "reached", "{v}");
+
+    // An address in the last block (never run in r1).
+    let v = about_json(&f, "0x00101a");
+    assert_eq!(v["routine"]["name"], "weapon", "{v}");
+    assert_eq!(v["block"]["start"], "0x001014", "{v}");
+    assert_eq!(v["block"]["status"], "static-only", "{v}");
+
+    let text = about_cmd(&f.db, CORP, "0x001004", false).unwrap();
+    assert!(
+        text.contains("weapon") && text.contains("0x001000"),
+        "{text}"
+    );
+}
+
+#[test]
+fn about_an_address_in_no_routine_is_an_error() {
+    let f = about_fixture();
+    let err = about_cmd(&f.db, CORP, "0x001500", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("0x001500"), "{err}");
+    assert!(about_cmd(&f.db, CORP, "not-an-address", false).is_err());
+}
+
+#[test]
+fn about_a_routine_without_blocks_of_its_own_reports_the_routine_as_its_one_block() {
+    let f = about_fixture();
+    let v = about_json(&f, "0x002000");
+    assert_eq!(v["routine"]["name"], "tiny", "{v}");
+    assert!(v["block"].is_object(), "exactly one block: {v}");
+    assert_eq!(v["block"]["start"], "0x002000", "{v}");
+    assert_eq!(v["block"]["end"], "0x002000", "{v}");
+}
+
+#[test]
+fn about_needs_a_build() {
+    let f = Fixture::new();
+    assert!(about_cmd(&f.db, CORP, "0x001000", false).is_err());
 }
 
 // ── build ────────────────────────────────────────────────────────────────────
@@ -525,7 +599,7 @@ fn seeds_writes_a_code_seeds_file_for_hidden_code() {
     build_cmd(&f.db, CORP, &f.config()).unwrap();
 
     let out = f.scratch.path().join("seeds.json");
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("seeds.json"), "{msg}");
 
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -548,16 +622,192 @@ fn seeds_writes_nothing_when_there_is_no_hidden_code() {
     build_cmd(&f.db, CORP, &f.config()).unwrap();
 
     let out = f.scratch.path().join("seeds.json");
-    let msg = seeds_cmd(&f.db, CORP, &out).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
     assert!(msg.contains("no hidden code"), "{msg}");
     assert!(!out.exists(), "no file is written");
+}
+
+fn hidden_code_at(id: &str, entry: u64) -> RunSpec {
+    RunSpec::new(id, CART)
+        .executes(&[0x1000, entry, entry + 4], 10)
+        .edge(0x1004, entry, 12)
+}
+
+fn read_seeds(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn seed<'a>(v: &'a Value, list: &str, address: &str) -> Option<&'a Value> {
+    v[list]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["address"] == address))
+}
+
+#[test]
+fn seeds_accumulate_across_rounds_so_the_loop_converges() {
+    let f = Fixture::new();
+    runs_add(&f.db, CORP, &[f.run(&hidden_code_at("ra", 0x1800))]).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let out = f.scratch.path().join("seeds.json");
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    let v = read_seeds(&out);
+    assert_eq!(v["round"], 1, "{v}");
+    assert_eq!(seed(&v, "seeds", "0x001800").unwrap()["first_round"], 1);
+
+    // The decompiler made 0x1800 a routine, so a rebuild with new evidence
+    // no longer has hidden code there; only the new region is hidden.
+    runs_remove(&f.db, CORP, "ra").unwrap();
+    runs_add(&f.db, CORP, &[f.run(&hidden_code_at("rb", 0x1900))]).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    assert!(!msg.contains("converged"), "{msg}");
+
+    let v = read_seeds(&out);
+    assert_eq!(v["round"], 2, "{v}");
+    assert_eq!(
+        seed(&v, "seeds", "0x001800").expect("round-1 seed is kept")["first_round"],
+        1,
+        "{v}"
+    );
+    assert_eq!(
+        seed(&v, "seeds", "0x001900").expect("new seed")["first_round"],
+        2,
+        "{v}"
+    );
+    assert_eq!(v["seeds"].as_array().unwrap().len(), 2, "{v}");
+}
+
+#[test]
+fn seeds_with_nothing_new_say_the_loop_has_converged_and_keep_the_round() {
+    let f = Fixture::new();
+    runs_add(&f.db, CORP, &[f.run(&hidden_code())]).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let out = f.scratch.path().join("seeds.json");
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    let before = read_seeds(&out);
+
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    assert!(
+        msg.contains("no new seeds") && msg.contains("converged"),
+        "{msg}"
+    );
+    let after = read_seeds(&out);
+    assert_eq!(after["round"], before["round"], "{after}");
+    assert_eq!(after["seeds"], before["seeds"], "{after}");
+}
+
+#[test]
+fn when_every_seed_failed_the_file_is_rewritten_with_no_seeds_and_the_command_fails() {
+    let f = Fixture::new();
+    runs_add(&f.db, CORP, &[f.run(&hidden_code())]).unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let out = f.scratch.path().join("seeds.json");
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
+
+    // The decompiler could not make a routine at 0x1800.
+    let mut v = read_seeds(&out);
+    v["seeds"][0]["failed"] = json!(true);
+    std::fs::write(&out, v.to_string()).unwrap();
+
+    // The region still points at 0x1800.
+    let err = seeds_cmd(&f.db, CORP, &out, None).unwrap_err().to_string();
+    assert!(err.contains("could not be made a routine"), "{err}");
+    assert!(err.contains("empty"), "{err}");
+    let v = read_seeds(&out);
+    assert!(v["seeds"].as_array().unwrap().is_empty(), "{v}");
+    assert!(seed(&v, "failed", "0x001800").is_some(), "{v}");
+}
+
+/// Two hidden regions (0x1800, 0x1900) and a seeds file proposing both.
+fn two_seeds() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    runs_add(
+        &f.db,
+        CORP,
+        &[
+            f.run(&hidden_code_at("ra", 0x1800)),
+            f.run(&hidden_code_at("rb", 0x1900)),
+        ],
+    )
+    .unwrap();
+    build_cmd(&f.db, CORP, &f.config()).unwrap();
+    let out = f.scratch.path().join("seeds.json");
+    seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    assert_eq!(read_seeds(&out)["seeds"].as_array().unwrap().len(), 2);
+    (f, out)
+}
+
+fn manifest(f: &Fixture, body: Value) -> PathBuf {
+    let p = f.scratch.path().join("decompile-manifest.json");
+    std::fs::write(&p, body.to_string()).unwrap();
+    p
+}
+
+#[test]
+fn failed_from_moves_the_targets_a_decompile_manifest_lists_to_the_failed_list() {
+    let forms = [
+        json!({"failed": ["0x001800"]}),
+        json!({"failed": [{"address": "0x001800", "reason": "no code"}]}),
+        json!({"failed": [{"target": "0x1800"}]}),
+        json!({"failed_targets": ["0x001800"]}),
+    ];
+    for body in forms {
+        let (f, out) = two_seeds();
+        let m = manifest(&f, body.clone());
+        let msg = seeds_cmd(&f.db, CORP, &out, Some(&m)).unwrap();
+        assert!(msg.contains("could not be made a routine"), "{body}: {msg}");
+
+        let v = read_seeds(&out);
+        let failed = seed(&v, "failed", "0x001800")
+            .unwrap_or_else(|| panic!("{body}: 0x001800 not in failed: {v}"));
+        assert_eq!(failed["failed"], true, "{body}: {v}");
+        assert!(seed(&v, "seeds", "0x001800").is_none(), "{body}: {v}");
+        assert!(seed(&v, "seeds", "0x001900").is_some(), "{body}: {v}");
+    }
+}
+
+#[test]
+fn failed_from_is_not_proposed_again_on_the_next_round() {
+    let (f, out) = two_seeds();
+    let m = manifest(&f, json!({"failed": ["0x001800"]}));
+    seeds_cmd(&f.db, CORP, &out, Some(&m)).unwrap();
+    let msg = seeds_cmd(&f.db, CORP, &out, None).unwrap();
+    assert!(msg.contains("no new seeds"), "{msg}");
+    let v = read_seeds(&out);
+    assert!(seed(&v, "failed", "0x001800").is_some(), "{v}");
+    assert!(seed(&v, "seeds", "0x001800").is_none(), "{v}");
+}
+
+#[test]
+fn failed_from_with_every_seed_failed_empties_the_seeds_and_fails() {
+    let (f, out) = two_seeds();
+    let m = manifest(&f, json!({"failed": ["0x001800", {"address": "0x001900"}]}));
+    let err = seeds_cmd(&f.db, CORP, &out, Some(&m))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("could not be made a routine"), "{err}");
+    let v = read_seeds(&out);
+    assert!(v["seeds"].as_array().unwrap().is_empty(), "{v}");
+    assert!(seed(&v, "failed", "0x001800").is_some(), "{v}");
+    assert!(seed(&v, "failed", "0x001900").is_some(), "{v}");
+}
+
+#[test]
+fn failed_from_an_unreadable_or_listless_manifest_is_an_error_and_changes_nothing() {
+    let (f, out) = two_seeds();
+    let before = std::fs::read(&out).unwrap();
+    let missing = f.scratch.path().join("nope.json");
+    assert!(seeds_cmd(&f.db, CORP, &out, Some(&missing)).is_err());
+    let listless = manifest(&f, json!({"ok": true}));
+    assert!(seeds_cmd(&f.db, CORP, &out, Some(&listless)).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), before);
 }
 
 #[test]
 fn seeds_need_a_build() {
     let f = Fixture::new();
     let out = f.scratch.path().join("seeds.json");
-    assert!(seeds_cmd(&f.db, CORP, &out).is_err());
+    assert!(seeds_cmd(&f.db, CORP, &out, None).is_err());
     assert!(!out.exists());
 }
 
@@ -1201,5 +1451,123 @@ mod claims {
         )
         .await;
         assert_eq!(data["refused"]["status"], "stale", "{data}");
+    }
+
+    // ── interior about, staleness cache, symlinked config (#98 leftovers) ────
+
+    #[tokio::test]
+    async fn a_claim_about_an_address_inside_a_routine_anchors_to_that_routine() {
+        let mut c = json!({"id": "survey.interior", "origin": "survey", "topic": "weapons",
+                           "text": "Something inside the weapon routine"});
+        c["about"] = json!(["0x001004"]); // not the entry 0x001000
+        let fx = indexed(json!({"format": 1, "claims": [c]}), &[r1()]).await;
+        let (s, _) = callimachus_core::kb::build::latest(fx.db.as_ref(), CORP)
+            .unwrap()
+            .unwrap();
+        let claim = s.claim("survey.interior").expect("claim");
+        assert_eq!(claim.anchors, vec![format!("{CORP}:0x1000")]);
+        assert!(
+            claim.unresolved_about.is_empty(),
+            "{:?}",
+            claim.unresolved_about
+        );
+    }
+
+    /// Push a file's modification time forward so a cache keyed by mtime sees
+    /// the edit whatever the filesystem's timestamp granularity.
+    fn bump_mtime(path: &Path) {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let now = std::fs::metadata(path).unwrap().modified().unwrap();
+        f.set_modified(now + std::time::Duration::from_secs(5))
+            .unwrap();
+    }
+
+    async fn refused_status(fx: &Indexed, q: &QueryService) -> Value {
+        let backend: Arc<dyn StorageBackend> = fx.db.clone();
+        let out = callimachus_mcp::dispatch::dispatch(
+            q,
+            &backend,
+            "fact",
+            json!({"corpus_id": CORP, "fact": "routine.weapon", "require_status": "verified"}),
+        )
+        .await;
+        out["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_repeat_query_gives_the_same_answer() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let q = fx.query();
+        let first = refused_status(&fx, &q).await;
+        let second = refused_status(&fx, &q).await;
+        assert_eq!(first, second);
+        assert!(first.get("refused").is_none(), "{first}");
+    }
+
+    #[tokio::test]
+    async fn a_claims_file_edited_after_a_query_makes_the_next_query_stale() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let q = fx.query();
+        assert!(refused_status(&fx, &q).await.get("refused").is_none());
+
+        let claims = fx.config().with_file_name("claims.json");
+        std::fs::write(
+            &claims,
+            json!({"format": 1, "checks": [
+                {"fact": "routine.weapon", "check": {"executes": {"at": ["0x001000", "0x00100a"]}}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        bump_mtime(&claims);
+        let data = refused_status(&fx, &q).await;
+        assert_eq!(data["refused"]["status"], "stale", "{data}");
+    }
+
+    #[tokio::test]
+    async fn a_config_file_edited_after_a_query_makes_the_next_query_stale() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        let q = fx.query();
+        assert!(refused_status(&fx, &q).await.get("refused").is_none());
+
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(fx.config()).unwrap()).unwrap();
+        cfg["player_facing_topics"] = json!(["weapons", "flow"]);
+        std::fs::write(fx.config(), cfg.to_string()).unwrap();
+        bump_mtime(&fx.config());
+        let data = refused_status(&fx, &q).await;
+        assert_eq!(data["refused"]["status"], "stale", "{data}");
+    }
+
+    #[tokio::test]
+    async fn a_config_reached_through_a_symlink_builds_and_is_not_stale_afterwards() {
+        let fx = indexed(weapon_verified(), &[r1()]).await;
+        // The config lives in `real/`; the symlink and the claims file are in `link/`.
+        let real = fx.scratch.path().join("real");
+        let link = fx.scratch.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&link).unwrap();
+        std::fs::write(
+            real.join("kb.json"),
+            json!({"format": 1, "player_facing_topics": ["weapons"],
+                   "states": [{"name": "play", "when": {"var": "var.flow", "eq": 4}}],
+                   "claims": ["claims.json"]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(link.join("claims.json"), weapon_verified().to_string()).unwrap();
+        std::os::unix::fs::symlink(real.join("kb.json"), link.join("kb.json")).unwrap();
+        assert!(!real.join("claims.json").exists());
+
+        build_cmd(fx.db.as_ref(), CORP, &link.join("kb.json")).unwrap_or_else(|e| panic!("{e:#}"));
+
+        let cfg = fx.db.corpus_require(CORP).unwrap().config;
+        let given = cfg["kb_config_path"].as_str().unwrap();
+        let canonical = cfg["kb_config_real_path"].as_str().unwrap();
+        assert!(given.ends_with("link/kb.json"), "{given}");
+        assert!(canonical.ends_with("real/kb.json"), "{canonical}");
+
+        assert_passes(&fx);
+        let q = fx.query();
+        assert!(refused_status(&fx, &q).await.get("refused").is_none());
     }
 }

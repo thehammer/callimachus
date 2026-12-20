@@ -296,12 +296,15 @@ impl World {
         if let Some(hex) = about.strip_prefix("0x")
             && let Ok(a) = u64::from_str_radix(hex, 16)
         {
+            // As the build does: an address inside a routine names that routine.
             return self
                 .code
                 .functions
                 .iter()
-                .filter(|f| f.address == a)
+                .find(|f| f.address == a)
+                .or_else(|| self.code.functions.iter().find(|f| f.contains(a)))
                 .map(|f| entity(f.address))
+                .into_iter()
                 .collect();
         }
         if let Some(f) = self.code.functions.iter().find(|f| f.name == about) {
@@ -1294,9 +1297,29 @@ fn a_dispatch_beyond_the_claimed_count_is_a_review_item_never_a_contradiction() 
 }
 
 #[test]
-fn table_count_is_supported_when_the_highest_observed_index_is_the_last() {
+fn a_reader_edge_to_the_last_index_alone_does_not_verify_the_count() {
+    // A reader's edge to the last index looks the same as a direct call.
     let s = table_count(4).snapshot(&[dispatching("r1", &[1, 3])]);
-    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+    let c = claim(&s, "survey.jump-count");
+    assert_ne!(c.status, Status::Verified, "{:?}", c.evidence);
+    assert_eq!(c.status, c.base);
+    assert!(counted(c, Effect::Supports).is_empty(), "{:?}", c.evidence);
+    assert!(counted(c, Effect::Contradicts).is_empty());
+    assert!(
+        has_review(&s, "table-count-last-index", "survey.jump-count"),
+        "{:?}",
+        s.review
+    );
+}
+
+#[test]
+fn a_count_with_no_dispatch_at_the_last_index_raises_no_last_index_item() {
+    let s = table_count(4).snapshot(&[dispatching("r1", &[0, 1])]);
+    assert!(
+        !s.review.iter().any(|r| r.kind == "table-count-last-index"),
+        "{:?}",
+        s.review
+    );
 }
 
 #[test]
@@ -1330,7 +1353,14 @@ fn table_count_may_name_the_table_by_its_fact() {
         vec![],
     ));
     let s = w.snapshot(&[dispatching("r1", &[3])]);
-    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+    // The check resolves the table by its fact (it is evaluated, with the
+    // last-index review item), and a last-index reader edge does not verify.
+    assert_eq!(claim(&s, "survey.jump-count").status, Status::Inferred);
+    assert!(
+        has_review(&s, "table-count-last-index", "survey.jump-count"),
+        "{:?}",
+        s.review
+    );
 }
 
 #[test]
@@ -1386,7 +1416,19 @@ fn an_explicit_check_on_a_code_table_fact_replaces_the_automatic_one() {
     let s = w.snapshot(&[dispatching("r1", &[3])]);
     let c = claim(&s, "table.jump");
     assert!(!c.check_auto);
-    assert_eq!(c.status, Status::Verified);
+    // Explicit check (count 4) evaluated: index 3 is the last index, which
+    // does not verify; the automatic check (count 3) would have said "above".
+    assert_eq!(c.status, Status::Inferred);
+    assert!(
+        has_review(&s, "table-count-last-index", "table.jump"),
+        "{:?}",
+        s.review
+    );
+    assert!(
+        !has_review(&s, "table-count-above", "table.jump"),
+        "{:?}",
+        s.review
+    );
 }
 
 // ── Perturbation ─────────────────────────────────────────────────────────────
@@ -1916,6 +1958,58 @@ fn a_routine_takes_its_status_from_its_role_claim_else_an_llm_purpose_else_open(
 }
 
 #[test]
+fn a_claim_about_an_address_inside_a_routine_anchors_to_it_but_is_not_its_role() {
+    let mut inside = claim_json("owner.mid", "owner", "Clamps the shot counter");
+    inside["about"] = json!(["0x00100a"]);
+    let s = World::new()
+        .claims(claims_file(vec![inside], vec![]))
+        .snapshot(&[run("r1").executes(&[WEAPON], 10)]);
+
+    let c = claim(&s, "owner.mid");
+    assert_eq!(c.anchors, vec![entity(WEAPON)], "anchored to the routine");
+    assert!(c.unresolved_about.is_empty());
+    assert!(
+        report::find_claim(&s, "0x00100a").is_some(),
+        "findable by the interior address"
+    );
+
+    let weapon = s.routine_at(WEAPON).unwrap();
+    assert_eq!(
+        weapon.role, None,
+        "an interior claim is not the routine's role"
+    );
+    assert_eq!(weapon.status, Status::Open, "the routine stays open");
+}
+
+#[test]
+fn a_claim_about_the_entry_address_is_the_routines_role_but_an_interior_one_is_not() {
+    let mut entry = claim_json("owner.entry", "owner", "Fires the weapon");
+    entry["about"] = json!(["0x001000"]);
+    let mut inside = claim_json("owner.mid", "owner", "Clamps the shot counter");
+    inside["about"] = json!(["0x00100a"]);
+    // Interior claim listed first so it would win on order alone.
+    let s = World::new()
+        .claims(claims_file(vec![inside, entry], vec![]))
+        .snapshot(&[]);
+    let weapon = s.routine_at(WEAPON).unwrap();
+    assert_eq!(weapon.role.as_deref(), Some("owner.entry"));
+    assert_eq!(weapon.status, Status::Inferred);
+}
+
+#[test]
+fn a_claim_naming_the_entry_and_an_interior_address_is_the_routines_role() {
+    let mut both = claim_json("owner.both", "owner", "Fires, then clamps");
+    both["about"] = json!(["0x001000", "0x00100a"]);
+    let s = World::new()
+        .claims(claims_file(vec![both], vec![]))
+        .snapshot(&[]);
+    assert_eq!(
+        s.routine_at(WEAPON).unwrap().role.as_deref(),
+        Some("owner.both")
+    );
+}
+
+#[test]
 fn a_routine_with_nothing_said_about_it_is_open() {
     let s = World::new().snapshot(&[]);
     assert_eq!(s.routine_at(BOMB).unwrap().status, Status::Open);
@@ -2380,7 +2474,8 @@ fn a_target_entered_from_one_instruction_of_the_reader_is_still_observed() {
         "{:?}",
         s.review
     );
-    assert_eq!(claim(&s, "survey.jump-count").status, Status::Verified);
+    // Index 3 of 4 is the last index: a reader edge there does not verify.
+    assert_ne!(claim(&s, "survey.jump-count").status, Status::Verified);
 }
 
 #[test]

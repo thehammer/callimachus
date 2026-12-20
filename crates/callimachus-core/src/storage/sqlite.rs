@@ -47,6 +47,22 @@ impl SqliteBackend {
         })
     }
 
+    /// Open an existing database for reading: no write, no migration. Refuses
+    /// an older schema (see [`Database::open_read_only`]).
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        Ok(Self {
+            db: Arc::new(Mutex::new(Database::open_read_only(path)?)),
+        })
+    }
+
+    /// Open for reading in a long-lived process over a store that may be
+    /// rebuilt meanwhile (see [`Database::open_read_only_live`]).
+    pub fn open_read_only_live(path: &Path) -> Result<Self> {
+        Ok(Self {
+            db: Arc::new(Mutex::new(Database::open_read_only_live(path)?)),
+        })
+    }
+
     /// Open an in-memory database. Useful for tests.
     pub fn open_in_memory() -> Result<Self> {
         Ok(Self {
@@ -461,6 +477,10 @@ impl StorageBackend for SqliteBackend {
 
     fn correction_list(&self, corpus_id: &str) -> Result<Vec<Correction>> {
         correction_store::list(&db!(self), corpus_id)
+    }
+
+    fn correction_fingerprint(&self, corpus_id: &str) -> Result<String> {
+        correction_store::fingerprint(&db!(self), corpus_id)
     }
 
     fn correction_list_for_collection(&self, collection_id: &str) -> Result<Vec<Correction>> {

@@ -228,6 +228,10 @@ pub trait StorageBackend: Send + Sync {
         kind: &CorrectionKind,
     ) -> Result<String>;
     fn correction_list(&self, corpus_id: &str) -> Result<Vec<Correction>>;
+    /// A cheap fingerprint of a corpus's corrections (count, newest time and
+    /// newest row, from one aggregate query): it changes when one is added or
+    /// removed, without reading any of them.
+    fn correction_fingerprint(&self, corpus_id: &str) -> Result<String>;
     fn correction_list_for_collection(&self, collection_id: &str) -> Result<Vec<Correction>>;
     fn correction_list_all(&self) -> Result<Vec<Correction>>;
     fn correction_delete(&self, id: &str) -> Result<bool>;

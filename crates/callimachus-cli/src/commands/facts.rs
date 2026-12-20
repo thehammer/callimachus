@@ -43,6 +43,13 @@ pub enum FactsCommand {
     Show { corpus_id: String, fact_id: String },
 }
 
+impl FactsCommand {
+    /// True when the command only reads the store.
+    pub fn is_read_only(&self) -> bool {
+        !matches!(self, FactsCommand::Import { .. })
+    }
+}
+
 pub fn run(cmd: FactsCommand, db: Arc<dyn StorageBackend>) -> Result<()> {
     match cmd {
         FactsCommand::Import {

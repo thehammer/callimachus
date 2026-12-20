@@ -403,6 +403,10 @@ impl StorageBackend for HookedBackend {
         self.gate("correction_list")?;
         self.inner.correction_list(corpus_id)
     }
+    fn correction_fingerprint(&self, corpus_id: &str) -> Result<String> {
+        self.gate("correction_fingerprint")?;
+        self.inner.correction_fingerprint(corpus_id)
+    }
     fn correction_list_for_collection(&self, collection_id: &str) -> Result<Vec<Correction>> {
         self.gate("correction_list_for_collection")?;
         self.inner.correction_list_for_collection(collection_id)

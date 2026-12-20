@@ -301,6 +301,21 @@ enum Command {
     /// Show pipeline version status for all corpora.
     Status,
 
+    /// Upgrade the store's schema to this binary's version. Read-only commands
+    /// refuse an older store rather than upgrading it.
+    Migrate,
+
+    /// What the latest knowledge-base build knows about an address: the
+    /// routine holding it (an address inside a routine resolves to it) and its block.
+    About {
+        corpus_id: String,
+        /// An address such as 0x002158.
+        address: String,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Upgrade corpora to the current pipeline version.
     Upgrade {
         /// Corpus to upgrade (omit to upgrade all corpora).
@@ -555,17 +570,29 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Corpus(sub) => {
-            let db = open_db(&db_path)?;
+            let db = if sub.is_read_only() {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::corpus::run(sub, db.as_ref(), &global_config)
         }
 
         Command::Facts(sub) => {
-            let db = open_db(&db_path)?;
+            let db = if sub.is_read_only() {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::facts::run(sub, db)
         }
 
         Command::Kb(sub) => {
-            let db = open_db(&db_path)?;
+            let db = if sub.is_read_only() {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::kb::run(sub, db)
         }
 
@@ -576,12 +603,19 @@ async fn main() -> Result<()> {
             json,
             why,
         } => {
-            let db = open_db(&db_path)?;
+            let db = open_db_read_only(&db_path)?;
             commands::stale::run(&corpus_id, &pass, &entities, json, why.as_deref(), db)
         }
 
         Command::Collection { sub } => {
-            let db = open_db(&db_path)?;
+            let db = if matches!(
+                sub,
+                CollectionCommand::List | CollectionCommand::Status { .. }
+            ) {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::collection::run(translate_collection_sub(sub), db.as_ref())
         }
 
@@ -627,7 +661,7 @@ async fn main() -> Result<()> {
         }
 
         Command::Inspect { sub } => {
-            let db = open_db(&db_path)?;
+            let db = open_db_read_only(&db_path)?;
             run_inspect(sub, db)
         }
 
@@ -656,7 +690,7 @@ async fn main() -> Result<()> {
             format,
             output,
         } => {
-            let db = open_db(&db_path)?;
+            let db = open_db_read_only(&db_path)?;
             match format.as_str() {
                 "jsonl" => match output {
                     Some(path) => {
@@ -790,8 +824,23 @@ async fn main() -> Result<()> {
         }
 
         Command::Status => {
-            let db = open_db(&db_path)?;
+            let db = open_db_read_only(&db_path)?;
             commands::status::run(db.as_ref())
+        }
+
+        Command::Migrate => commands::migrate::run(&db_path),
+
+        Command::About {
+            corpus_id,
+            address,
+            json,
+        } => {
+            let db = open_db_read_only(&db_path)?;
+            print!(
+                "{}",
+                commands::kb::about_cmd(db.as_ref(), &corpus_id, &address, json)?
+            );
+            Ok(())
         }
 
         Command::Upgrade { corpus_id, dry_run } => {
@@ -820,7 +869,11 @@ async fn main() -> Result<()> {
         },
 
         Command::History { sub } => {
-            let db = open_db(&db_path)?;
+            let db = if sub.is_read_only() {
+                open_db_read_only(&db_path)?
+            } else {
+                open_db(&db_path)?
+            };
             commands::history::run(sub, db, &global_config).await
         }
     }
@@ -1177,6 +1230,21 @@ fn translate_collection_sub(sub: CollectionCommand) -> CollectionSubcommand {
 fn open_db(path: &std::path::Path) -> Result<Arc<dyn StorageBackend>> {
     tracing::debug!("opening database at {}", path.display());
     let backend = SqliteBackend::open(path)
+        .with_context(|| format!("opening database at {}", path.display()))?;
+    Ok(Arc::new(backend))
+}
+
+/// Open a store for a command that only reads. Never writes and never
+/// migrates: an older schema is refused with a pointer to `calli migrate`.
+fn open_db_read_only(path: &std::path::Path) -> Result<Arc<dyn StorageBackend>> {
+    tracing::debug!("opening database read-only at {}", path.display());
+    if !path.exists() {
+        bail!(
+            "no store at {}; index something first (a write command creates it)",
+            path.display()
+        );
+    }
+    let backend = SqliteBackend::open_read_only(path)
         .with_context(|| format!("opening database at {}", path.display()))?;
     Ok(Arc::new(backend))
 }

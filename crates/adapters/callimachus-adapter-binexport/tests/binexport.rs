@@ -1190,3 +1190,268 @@ async fn function_used_as_value_reconciles_with_function_entity() {
         }
     }
 }
+
+// ── Re-decompile: the store follows the bundle ───────────────────────────────
+
+/// Rewrite the bundle as a new decompile: 0x003000 is gone and 0x001000's C
+/// text changed.
+fn redecompile_without_0x3000(root: &Path) {
+    let kept: Vec<String> = std::fs::read_to_string(root.join("functions.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.contains("\"0x003000\""))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(kept.len(), 2);
+    std::fs::write(root.join("functions.jsonl"), kept.join("\n")).unwrap();
+    std::fs::remove_file(root.join("asm/00003000.s")).unwrap();
+    write(
+        root,
+        "c/00001000.c",
+        "// FUN_00001000 decompiled again\nvoid FUN_00001000(void)\n{\n  RAM_ff0010 = 2;\n  return;\n}\n",
+    );
+    set_counts(
+        root,
+        json!({"functions": 2, "decompile_failed": 0, "tables": 2, "ports": 1, "ram": 1}),
+    );
+}
+
+#[tokio::test]
+async fn reindexing_a_redecompiled_bundle_leaves_no_chunk_or_entity_of_a_dropped_function() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    let adapter = Arc::new(BinExportAdapter::new());
+    index(dir.path(), db.clone(), adapter.clone()).await;
+    assert_eq!(db.chunk_count(CORP).unwrap(), 3);
+    assert!(
+        db.entity_get_by_id(&format!("{CORP}:0x3000"))
+            .unwrap()
+            .is_some()
+    );
+
+    redecompile_without_0x3000(dir.path());
+    index(dir.path(), db.clone(), adapter).await;
+
+    assert_eq!(db.chunk_count(CORP).unwrap(), 2, "one chunk per function");
+    let chunks = db.chunk_list(CORP).unwrap();
+    assert!(
+        !chunks.iter().any(|c| c.location.path == "fn/00003000"),
+        "no chunk for the dropped function"
+    );
+    for path in ["fn/00001000", "fn/00002000"] {
+        let n = chunks.iter().filter(|c| c.location.path == path).count();
+        assert_eq!(n, 1, "{path}: exactly one chunk per location");
+    }
+    let c1 = chunks
+        .iter()
+        .find(|c| c.location.path == "fn/00001000")
+        .unwrap();
+    assert!(
+        c1.content.contains("RAM_ff0010 = 2;"),
+        "the re-decompiled content replaced the old: {}",
+        c1.content
+    );
+    assert!(
+        db.entity_get_by_id(&format!("{CORP}:0x3000"))
+            .unwrap()
+            .is_none(),
+        "the dropped function's entity is gone"
+    );
+    assert_eq!(entity(&db, "0x1000").kind, "function");
+    assert_eq!(entity(&db, "0x2000").kind, "function");
+}
+
+/// Re-run the chunk and structure passes with an incremental change manifest
+/// that marks only `dirty` chunk paths (such as `fn/00001000`) as changed.
+async fn index_with_manifest(_bundle: &Path, db: Arc<SqliteBackend>, dirty: &[&str]) {
+    use callimachus_adapter_contract::{ChangeKind, ChangedSource};
+    use callimachus_core::indexing::change_manifest::ChangeManifest;
+    let corpus = db.corpus_require(CORP).unwrap();
+    let changed = dirty
+        .iter()
+        .map(|p| ChangedSource {
+            path: p.to_string(),
+            kind: ChangeKind::Modified,
+            commit_meta: None,
+        })
+        .collect();
+    let manifest = ChangeManifest::from_changed("v2", changed);
+    assert!(!manifest.all_dirty);
+    let pipeline = IndexPipeline {
+        db: db.clone(),
+        adapter: Arc::new(BinExportAdapter::new()),
+        llm: Arc::new(DryRunProvider::new()),
+        embedder: None,
+    };
+    pipeline
+        .run(
+            &corpus,
+            IndexOptions {
+                passes: vec![Pass::Chunk, Pass::Structure],
+                change_manifest: Some(manifest),
+                ..IndexOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_incremental_reindex_removes_the_chunk_of_a_function_the_bundle_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    index(dir.path(), db.clone(), Arc::new(BinExportAdapter::new())).await;
+    assert_eq!(db.chunk_count(CORP).unwrap(), 3);
+
+    redecompile_without_0x3000(dir.path());
+    index_with_manifest(dir.path(), db.clone(), &["fn/00001000"]).await;
+
+    let chunks = db.chunk_list(CORP).unwrap();
+    assert_eq!(chunks.len(), 2, "one chunk per remaining function");
+    assert!(
+        !chunks.iter().any(|c| c.location.path == "fn/00003000"),
+        "no chunk for the dropped function"
+    );
+    let c1 = chunks
+        .iter()
+        .find(|c| c.location.path == "fn/00001000")
+        .unwrap();
+    assert!(c1.content.contains("RAM_ff0010 = 2;"), "{}", c1.content);
+    assert!(
+        db.entity_get_by_id(&format!("{CORP}:0x3000"))
+            .unwrap()
+            .is_none(),
+        "the dropped function's entity is gone"
+    );
+}
+
+#[tokio::test]
+async fn an_incremental_reindex_with_nothing_dirty_still_drops_a_removed_function() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    index(dir.path(), db.clone(), Arc::new(BinExportAdapter::new())).await;
+
+    redecompile_without_0x3000(dir.path());
+    index_with_manifest(dir.path(), db.clone(), &[]).await;
+
+    let chunks = db.chunk_list(CORP).unwrap();
+    assert!(
+        !chunks.iter().any(|c| c.location.path == "fn/00003000"),
+        "the bundle no longer lists it"
+    );
+}
+
+#[tokio::test]
+async fn an_incremental_reindex_removes_nothing_when_the_function_list_did_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    index(dir.path(), db.clone(), Arc::new(BinExportAdapter::new())).await;
+    let before: Vec<String> = {
+        let mut v: Vec<String> = db
+            .chunk_list(CORP)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.location.path)
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(before.len(), 3);
+
+    // Same functions; one of them is re-decompiled.
+    write(
+        dir.path(),
+        "c/00001000.c",
+        "// FUN_00001000 decompiled again\nvoid FUN_00001000(void)\n{\n  RAM_ff0010 = 2;\n  return;\n}\n",
+    );
+    index_with_manifest(dir.path(), db.clone(), &["fn/00001000"]).await;
+
+    let mut after: Vec<String> = db
+        .chunk_list(CORP)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.location.path)
+        .collect();
+    after.sort();
+    assert_eq!(after, before);
+    assert!(
+        db.entity_get_by_id(&format!("{CORP}:0x3000"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_changed_chunk_the_manifest_marks_clean_keeps_its_old_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    index(dir.path(), db.clone(), Arc::new(BinExportAdapter::new())).await;
+    let old: Vec<String> = db
+        .chunk_list(CORP)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(old.len(), 3);
+
+    // The bundle's C text changed (so the chunk id would change), but the
+    // manifest says nothing is dirty: the replacement is never inserted, so
+    // the old chunk must not be swept.
+    write(
+        dir.path(),
+        "c/00001000.c",
+        "// FUN_00001000 decompiled again\nvoid FUN_00001000(void)\n{\n  RAM_ff0010 = 2;\n  return;\n}\n",
+    );
+    index_with_manifest(dir.path(), db.clone(), &[]).await;
+
+    let mut after: Vec<String> = db
+        .chunk_list(CORP)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let mut old = old;
+    old.sort();
+    after.sort();
+    assert_eq!(
+        after, old,
+        "no chunk lost while its replacement was skipped"
+    );
+}
+
+#[tokio::test]
+async fn the_corpus_overview_agrees_with_the_bundle_after_a_reindex() {
+    use callimachus_core::QueryService;
+    use callimachus_core::corrections::CorrectionsEngine;
+    use callimachus_core::query::CorpusOverviewInput;
+    use callimachus_core::types::ToolResult;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_bundle(dir.path());
+    let db = Arc::new(SqliteBackend::open_in_memory().unwrap());
+    let adapter = Arc::new(BinExportAdapter::new());
+    index(dir.path(), db.clone(), adapter.clone()).await;
+
+    redecompile_without_0x3000(dir.path());
+    // The platform record in the corpus config follows the manifest.
+    let mut cfg = db.corpus_require(CORP).unwrap().config;
+    merge_platform_config(&mut cfg, dir.path()).unwrap();
+    db.corpus_set_config(CORP, &cfg).unwrap();
+    index(dir.path(), db.clone(), adapter).await;
+
+    let engine = CorrectionsEngine::load(db.as_ref(), CORP).unwrap();
+    let q = QueryService::with_corrections(db.clone(), engine);
+    let overview = match q.corpus_overview(CorpusOverviewInput {
+        corpus_id: CORP.into(),
+    }) {
+        ToolResult::Ok(s) => s.data,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(overview.chunk_count, 2);
+    assert_eq!(overview.routines, Some(2));
+}

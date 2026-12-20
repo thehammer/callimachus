@@ -206,6 +206,54 @@ fn build_staleness(
     Ok(None)
 }
 
+/// What [`staleness`] depends on, cheaply: the snapshot, the corrections (every
+/// fact edit is one), the registered runs with the modification times of each
+/// run folder and its `run.json`, and the modification times of the config and
+/// the claims files. Two calls with the same key give the same staleness, short
+/// of an evidence file inside a run folder changing without touching either
+/// mtime. Callers cache by it, so a query does not re-hash every fact and
+/// re-read every file.
+pub fn staleness_key(db: &dyn StorageBackend, corpus_id: &str, s: &Snapshot) -> Result<String> {
+    let mtime = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+    };
+    let mut h = Sha256::new();
+    let mut put = |part: String| {
+        h.update(part.as_bytes());
+        h.update(b"\0");
+    };
+    put(s.input_digest.clone());
+    put(db.correction_fingerprint(corpus_id)?);
+    let corpus = db.corpus_require(corpus_id)?;
+    let root = evidence_root(&corpus.config);
+    put(format!("{:?}", corpus.config.get("address_mask")));
+    for (id, stored) in db.kb_run_list(corpus_id)? {
+        let p = Path::new(&stored);
+        let dir = match (&root, p.is_relative()) {
+            (Some(root), true) => root.join(p),
+            _ => p.to_path_buf(),
+        };
+        put(format!(
+            "{id}\0{stored}\0{:?}\0{:?}",
+            mtime(&dir),
+            mtime(&dir.join("run.json"))
+        ));
+    }
+    if let Some(path) = corpus.config.get(CONFIG_PATH_KEY).and_then(|v| v.as_str()) {
+        let path = std::path::PathBuf::from(path);
+        put(format!("{}\0{:?}", path.display(), mtime(&path)));
+        let base = path.parent().unwrap_or(Path::new(""));
+        for name in s.inputs.iter().flat_map(|i| i.files.keys()) {
+            put(format!("{name}\0{:?}", mtime(&base.join(name))));
+        }
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 /// Compare the build with the facts, run folders, config and claims files as
 /// they are now.
 pub fn staleness(db: &dyn StorageBackend, corpus_id: &str, s: &Snapshot) -> Result<Staleness> {

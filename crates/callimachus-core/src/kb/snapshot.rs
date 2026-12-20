@@ -107,6 +107,23 @@ pub struct TopicTag {
     pub basis: String,
 }
 
+/// Why a routine is player-facing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PfBasis {
+    /// `write`, `read`, `table` (a static edge to player-facing state),
+    /// `fact` (the routine itself is anchored to a player-facing topic).
+    pub kind: String,
+    pub topic: String,
+    /// The variable, table or routine behind it, as an entity id.
+    pub via: String,
+}
+
+impl PfBasis {
+    pub fn text(&self) -> String {
+        format!("{} {} ({})", self.kind, self.via, self.topic)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Routine {
     pub entity_id: String,
@@ -119,6 +136,9 @@ pub struct Routine {
     pub blocks: Vec<usize>,
     pub topics: Vec<TopicTag>,
     pub player_facing: bool,
+    /// Why the routine is player-facing (empty when it is not).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub player_facing_basis: Vec<PfBasis>,
     /// Named states in which any block was observed.
     pub states: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,8 +176,11 @@ pub struct Routine {
 }
 
 impl Routine {
+    /// True when the routine is anchored to `topic` or is player-facing by
+    /// reads, writes, tables or calls of state of that topic.
     pub fn has_topic(&self, topic: &str) -> bool {
         self.topics.iter().any(|t| t.topic == topic)
+            || self.player_facing_basis.iter().any(|b| b.topic == topic)
     }
 }
 
@@ -321,6 +344,9 @@ pub struct Snapshot {
     /// Named states, in config order.
     pub states: Vec<String>,
     pub player_facing_topics: Vec<String>,
+    /// Variable fact ids exempted from the player-facing rule by the config.
+    #[serde(default)]
+    pub player_facing_exempt: Vec<String>,
     /// Masked addresses of the `variable` facts as of the build, by fact id,
     /// so inline conditions resolve against the build, not live facts.
     #[serde(default)]

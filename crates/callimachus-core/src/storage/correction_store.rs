@@ -42,6 +42,24 @@ pub fn list(db: &Database, corpus_id: &str) -> Result<Vec<Correction>> {
     collect_corrections(stmt.query_map(params![corpus_id], row_to_correction)?)
 }
 
+/// Count, newest `applied_at` and newest rowid of a corpus's corrections, as one
+/// string, from a single aggregate query.
+pub fn fingerprint(db: &Database, corpus_id: &str) -> Result<String> {
+    let row = db.conn().query_row(
+        "SELECT COUNT(*), COALESCE(MAX(applied_at), ''), COALESCE(MAX(rowid), 0) FROM scholia
+         WHERE corpus_id = ?1",
+        params![corpus_id],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    Ok(format!("{}:{}:{}", row.0, row.1, row.2))
+}
+
 /// List collection-scoped corrections (EntityLink records) for one collection.
 pub fn list_for_collection(db: &Database, collection_id: &str) -> Result<Vec<Correction>> {
     let mut stmt = db.conn().prepare(
